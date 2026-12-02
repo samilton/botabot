@@ -1,0 +1,6 @@
+/target
+/result*
+/sidecar/node_modules
+/lab/out
+/lab/tofu/.terraform
+/lab/tofu/*.tfstate*

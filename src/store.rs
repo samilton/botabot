@@ -1,0 +1,34 @@
+//! Persists the fleet (session configs + resumable ids) between launches.
+use std::path::PathBuf;
+
+use crate::backend::SessionConfig;
+
+fn path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("BOTABOT_FLEET_FILE") {
+        return Some(PathBuf::from(p));
+    }
+    Some(dirs::config_dir()?.join("botabot").join("fleet.json"))
+}
+
+pub fn load() -> Vec<SessionConfig> {
+    path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save(configs: &[SessionConfig]) {
+    let Some(p) = path() else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(configs) {
+        Ok(json) => {
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+        Err(e) => log::warn!("could not serialize fleet: {e}"),
+    }
+}

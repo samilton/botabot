@@ -1,0 +1,137 @@
+# Botabot
+
+A native desktop app (Rust + [GPUI](https://gpui.rs)) for running and supervising a
+fleet of Claude agents side by side: start sessions, watch their transcripts and tool
+calls, answer permission prompts, interrupt, stop, and resume them later.
+
+Each session can run on one of three backends:
+
+| Backend | How it runs | Permission prompts |
+| --- | --- | --- |
+| **Claude Code CLI** | Spawns `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` and speaks the SDK control protocol directly | Routed to the UI (`can_use_tool`) |
+| **Agent SDK** | Spawns `sidecar/sdk-bridge.mjs`, which runs `@anthropic-ai/claude-agent-sdk`'s `query()` with a `canUseTool` callback | Routed to the UI |
+| **kagent (A2A)** | Talks A2A JSON-RPC (`message/stream` over SSE) to an Agent hosted by [kagent](https://kagent.dev) in Kubernetes | Handled by kagent |
+
+## Architecture
+
+```
+            ┌────────────────────────── GPUI (main thread) ───────────────────────────┐
+            │ Fleet view ── sidebar, composer, permission cards, transcript           │
+            │   └─ Entity<Session> × N  (status, transcript, pending approvals, cost) │
+            └───────────────▲─────────────────────────────────────────┬───────────────┘
+                 SessionEvent (async-channel)              SessionCommand (async-channel)
+            ┌───────────────┴─────────────────────────────────────────▼───────────────┐
+            │ backend::spawn(SessionConfig)                                            │
+            │   stream_json.rs ── claude CLI   ─┐ same NDJSON + control_request       │
+            │                  └─ node sdk-bridge┘ protocol, one translator           │
+            │   kagent.rs     ── HTTP A2A client (ureq, SSE), contextId = resume id   │
+            └──────────────────────────────────────────────────────────────────────────┘
+```
+
+* `src/backend/` turns each transport into the same `SessionEvent` stream
+  (`AssistantText`, `ToolUse`, `ToolResult`, `PermissionRequest`, `TurnFinished`, …), so the UI never
+  branches on backend. Adding a backend means one new file.
+* Blocking I/O lives on plain threads; events reach GPUI through `async-channel` and
+  `cx.spawn`.
+* The fleet (configs plus resumable session ids or kagent contextIds) is saved to
+  `~/.config/botabot/fleet.json` (override with `BOTABOT_FLEET_FILE`). Restored sessions
+  start stopped, and **Resume** continues the same conversation.
+* **Resuming Claude Code sessions:** Claude Code (both the CLI and the Agent SDK) saves each
+  conversation as `~/.claude/projects/<cwd with non-alphanumerics → '-'>/<session-id>.jsonl`
+  (or under `$CLAUDE_CONFIG_DIR`). It doesn't use `<cwd>/.claude`; that folder holds project
+  settings. The new-session form lists the past sessions for the chosen folder (title,
+  last prompt, age, branch) and resumes one with `--resume <id>`. `src/history.rs` also
+  replays the saved transcript into the UI, so you see the earlier conversation.
+* **Browse…** opens the native folder picker (XDG desktop portal on Linux, NSOpenPanel on
+  macOS, the shell dialog on Windows).
+* `src/text_input.rs` is GPUI's input example, extended with submit, Tab focus, and
+  horizontal scrolling.
+
+## Running
+
+```sh
+nix develop                 # toolchain + native libs + node
+(cd sidecar && npm ci)      # only needed for the Agent SDK backend
+cargo run
+```
+
+or just `nix run`.
+
+Keys: **Ctrl/⌘-N** new session · **Alt-↑/↓** switch session · **Ctrl/⌘-.** interrupt ·
+**Enter** send · **Tab** next field.
+
+### kagent
+
+```sh
+kubectl -n kagent port-forward svc/kagent-controller 8083
+```
+
+Then create a session with backend *kagent*, URL `http://127.0.0.1:8083`, and agent
+`kagent/k8s-agent` (namespace/name). This uses kagent **0.x** A2A paths; kagent 1.0 isn't supported yet.
+
+For a gateway-protected setup with **Entra ID sign-in** (agentgateway in front of kagent on kind,
+Entra apps via OpenTofu), see [`lab/README.md`](lab/README.md). When
+`~/.config/botabot/auth.json` exists, the sidebar shows **Sign in with Entra ID**, and kagent
+requests carry a token for that agent's API scope. `BOTABOT_KAGENT_TOKEN` still overrides it.
+
+### Environment overrides
+
+| Variable | Purpose |
+| --- | --- |
+| `BOTABOT_CLAUDE_BIN` | Path to the `claude` executable |
+| `BOTABOT_NODE` / `BOTABOT_SDK_BRIDGE` | Node binary / bridge script for the SDK backend |
+| `BOTABOT_KAGENT_TOKEN` | Bearer token for kagent |
+| `BOTABOT_FLEET_FILE` | Where the fleet is persisted |
+| `RUST_LOG=debug` | Also logs CLI stderr |
+
+## Nix builds and cross-compiling
+
+| Output | Built on | Notes |
+| --- | --- | --- |
+| `packages.x86_64-linux.default` | Linux | Wrapped binary with Vulkan/Wayland/X11 libs on `LD_LIBRARY_PATH`, bundled Node, and the SDK sidecar |
+| `packages.aarch64-linux.default` | Linux arm64 (or a remote builder) | Same |
+| `packages.x86_64-linux.windows` | **Linux → Windows** (mingw-w64) | `botabot.exe` plus `sidecar/` sources (`npm ci` there for the SDK backend) |
+| `packages.aarch64-darwin.default` | **macOS** (Apple Silicon), or a darwin remote builder | `bin/botabot` + `Applications/Botabot.app`, built with `--features runtime-shaders` |
+
+```sh
+nix build            # native
+nix build .#windows  # cross: result/bin/botabot.exe
+```
+
+**Non-NixOS Linux (e.g. Arch/CachyOS with NVIDIA):** the Nix-built binary uses Nix's Vulkan
+loader, which can't load the distro's GPU driver (`Unable to init GPU context:
+NoSupportedDeviceFound`). Either run it through nixGL:
+
+```sh
+nix run --impure github:nix-community/nixGL#nixVulkanNvidia -- ./result/bin/botabot   # NVIDIA
+nix run --impure github:nix-community/nixGL#nixVulkanIntel  -- ./result/bin/botabot   # Mesa
+```
+
+or just `cargo build --release` against your system libraries. On NixOS it works as-is.
+
+**Windows status:** the cross-built `.exe` links and starts. Under Wine it creates a D3D11.1
+device, then stops at "Error creating DirectWriteTextSystem", a Wine DirectWrite limitation.
+It hasn't been run on real Windows yet.
+
+Why macOS isn't cross-compiled from Linux: GPUI links Apple frameworks (Metal, AppKit,
+CoreText), and nixpkgs doesn't support Linux → Darwin cross. The flake still builds the
+Mac app on any Apple Silicon Mac or [nix-darwin linux-builder / remote builder](https://nixos.org/manual/nix/stable/advanced-topics/distributed-builds)
+setup, and uses GPUI's `runtime_shaders` feature so it doesn't need Xcode's `metal` compiler.
+Intel Macs aren't covered because nixpkgs 26.11 dropped `x86_64-darwin`.
+
+Why Windows works: GPUI only precompiles its HLSL shaders when the *build host* is Windows.
+`Cargo.toml` turns on `debug-assertions` for the `gpui` package in release builds so it
+compiles them at runtime with `D3DCompile` (in `d3dcompiler_47.dll`, which ships with
+Windows 10/11).
+
+## Known gaps / next steps
+
+* Transcript text isn't selectable or copyable yet, and markdown renders as plain text.
+* Text input is single-line (pasted newlines become spaces).
+* Assistant text appears per content block. Streaming deltas
+  (`--include-partial-messages`) would make it feel live.
+* "Allow always" (send `permission_suggestions` back as `updatedPermissions`), a model
+  switcher (`set_model` control request), and worktree-per-session would make fleets
+  safer and easier to run.
+* kagent human-in-the-loop (`input-required` tasks) is shown but can't be answered from
+  the UI yet.

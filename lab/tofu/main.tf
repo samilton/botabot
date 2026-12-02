@@ -1,0 +1,345 @@
+# Entra ID setup for the Botabot + kagent + agentgateway lab.
+#
+# Works on a free Entra tenant. Entra *Agent ID* (agent identity blueprints) needs
+# Frontier / Agent 365 licensing, so each agent is modelled as a regular app
+# registration with the same token shape: the user's token is issued *to the
+# agent's API*, and the agent can later OBO-exchange it for downstream tokens.
+#
+#   az login --tenant <your-tenant> --allow-no-subscriptions
+#   tofu init && tofu apply
+
+terraform {
+  required_version = ">= 1.8"
+  required_providers {
+    azuread = { source = "hashicorp/azuread", version = "~> 3.10" }
+    random  = { source = "hashicorp/random", version = "~> 3.7" }
+    local   = { source = "hashicorp/local", version = "~> 2.5" }
+  }
+}
+
+provider "azuread" {}
+
+variable "prefix" {
+  description = "Prefix for every object this lab creates."
+  type        = string
+  default     = "botabot-lab"
+}
+
+variable "agents" {
+  description = "kagent agents to protect, keyed by a short name, value = namespace/name."
+  type        = map(string)
+  default = {
+    k8s = "kagent/k8s-agent"
+  }
+}
+
+variable "create_outsider" {
+  description = "Create a test user who is NOT in the operators group (to see a 403)."
+  type        = bool
+  default     = true
+}
+
+data "azuread_client_config" "current" {}
+
+data "azuread_domains" "initial" {
+  only_initial = true
+}
+
+data "azuread_application_published_app_ids" "well_known" {}
+
+data "azuread_service_principal" "msgraph" {
+  client_id = data.azuread_application_published_app_ids.well_known.result["MicrosoftGraph"]
+}
+
+locals {
+  owners     = [data.azuread_client_config.current.object_id]
+  domain     = data.azuread_domains.initial.domains[0].domain_name
+  tenant_id  = data.azuread_client_config.current.tenant_id
+  graph_oidc = ["openid", "profile", "offline_access", "User.Read"]
+}
+
+# ---------------------------------------------------------------------------
+# Who may use the agents
+# ---------------------------------------------------------------------------
+
+resource "azuread_group" "operators" {
+  display_name     = "${var.prefix}-operators"
+  description      = "Allowed through agentgateway to the lab's kagent agents."
+  security_enabled = true
+  owners           = local.owners
+  members          = local.owners
+}
+
+resource "random_password" "outsider" {
+  count   = var.create_outsider ? 1 : 0
+  length  = 24
+  special = true
+}
+
+resource "azuread_user" "outsider" {
+  count                 = var.create_outsider ? 1 : 0
+  user_principal_name   = "${var.prefix}-outsider@${local.domain}"
+  display_name          = "Botabot lab outsider"
+  password              = random_password.outsider[0].result
+  force_password_change = false
+}
+
+# ---------------------------------------------------------------------------
+# Downstream API the agents call on the user's behalf (phase 2: OBO demo)
+# ---------------------------------------------------------------------------
+
+resource "random_uuid" "whoami_scope" {}
+
+resource "azuread_application" "whoami" {
+  display_name     = "${var.prefix}-whoami-api"
+  sign_in_audience = "AzureADMyOrg"
+  owners           = local.owners
+
+  api {
+    requested_access_token_version = 2
+    oauth2_permission_scope {
+      id                         = random_uuid.whoami_scope.result
+      value                      = "access_as_user"
+      type                       = "User"
+      enabled                    = true
+      admin_consent_display_name = "Call whoami as the signed-in user"
+      admin_consent_description  = "Lets an agent call the whoami demo API on behalf of the user."
+      user_consent_display_name  = "Call whoami as you"
+      user_consent_description   = "Lets an agent call the whoami demo API on your behalf."
+    }
+  }
+}
+
+resource "azuread_application_identifier_uri" "whoami" {
+  application_id = azuread_application.whoami.id
+  identifier_uri = "api://${azuread_application.whoami.client_id}"
+}
+
+resource "azuread_service_principal" "whoami" {
+  client_id = azuread_application.whoami.client_id
+  owners    = local.owners
+}
+
+# ---------------------------------------------------------------------------
+# One API app per kagent agent (stand-in for an Entra agent identity)
+# ---------------------------------------------------------------------------
+
+resource "random_uuid" "agent_scope" {
+  for_each = var.agents
+}
+
+resource "azuread_application" "agent" {
+  for_each         = var.agents
+  display_name     = "${var.prefix}-agent-${each.key}"
+  sign_in_audience = "AzureADMyOrg"
+  owners           = local.owners
+  notes            = "kagent agent ${each.value}"
+
+  # Put the user's security-group IDs in access tokens issued to this API,
+  # so agentgateway can authorize on `groups`.
+  group_membership_claims = ["SecurityGroup"]
+
+  api {
+    requested_access_token_version = 2
+    oauth2_permission_scope {
+      id                         = random_uuid.agent_scope[each.key].result
+      value                      = "access_as_user"
+      type                       = "User"
+      enabled                    = true
+      admin_consent_display_name = "Use ${each.value} as the signed-in user"
+      admin_consent_description  = "Lets Botabot send work to the ${each.value} agent on behalf of the user."
+      user_consent_display_name  = "Use ${each.value} as you"
+      user_consent_description   = "Lets Botabot send work to the ${each.value} agent on your behalf."
+    }
+  }
+
+  # The agent may exchange the user's token (OBO) for the whoami API.
+  required_resource_access {
+    resource_app_id = azuread_application.whoami.client_id
+    resource_access {
+      id   = random_uuid.whoami_scope.result
+      type = "Scope"
+    }
+  }
+}
+
+resource "azuread_application_identifier_uri" "agent" {
+  for_each       = var.agents
+  application_id = azuread_application.agent[each.key].id
+  identifier_uri = "api://${azuread_application.agent[each.key].client_id}"
+}
+
+resource "azuread_service_principal" "agent" {
+  for_each  = var.agents
+  client_id = azuread_application.agent[each.key].client_id
+  owners    = local.owners
+}
+
+# Let the Azure CLI request tokens for the agent API, so lab/smoke.sh can test
+# the gateway with `az account get-access-token --scope api://<agent>/access_as_user`.
+resource "azuread_application_pre_authorized" "azure_cli" {
+  for_each             = var.agents
+  application_id       = azuread_application.agent[each.key].id
+  authorized_client_id = "04b07795-8ddb-461a-bbee-02f9e1bf7b46" # Microsoft Azure CLI
+  permission_ids       = [random_uuid.agent_scope[each.key].result]
+}
+
+# Client secret for the agent's OBO exchange. (On AKS you'd use workload identity
+# federation instead; kind's OIDC issuer isn't publicly reachable by Entra.)
+resource "azuread_application_password" "agent" {
+  for_each       = var.agents
+  application_id = azuread_application.agent[each.key].id
+  display_name   = "kind-lab"
+  end_date       = timeadd(plantimestamp(), "2160h") # 90 days
+  lifecycle {
+    ignore_changes = [end_date]
+  }
+}
+
+# Admin consent: agent -> whoami (so OBO works without a user consent prompt).
+resource "azuread_service_principal_delegated_permission_grant" "agent_whoami" {
+  for_each                             = var.agents
+  service_principal_object_id          = azuread_service_principal.agent[each.key].object_id
+  resource_service_principal_object_id = azuread_service_principal.whoami.object_id
+  claim_values                         = ["access_as_user"]
+}
+
+# ---------------------------------------------------------------------------
+# Botabot desktop app (public client, auth code + PKCE on a loopback port)
+# ---------------------------------------------------------------------------
+
+resource "azuread_application" "botabot" {
+  display_name                   = "${var.prefix}-botabot"
+  sign_in_audience               = "AzureADMyOrg"
+  owners                         = local.owners
+  fallback_public_client_enabled = true
+
+  # Entra allows any port on http://localhost for native apps.
+  public_client {
+    redirect_uris = ["http://localhost"]
+  }
+
+  required_resource_access {
+    resource_app_id = data.azuread_application_published_app_ids.well_known.result["MicrosoftGraph"]
+    dynamic "resource_access" {
+      for_each = ["openid", "profile", "offline_access", "User.Read"]
+      content {
+        id   = data.azuread_service_principal.msgraph.oauth2_permission_scope_ids[resource_access.value]
+        type = "Scope"
+      }
+    }
+  }
+
+  dynamic "required_resource_access" {
+    for_each = var.agents
+    content {
+      resource_app_id = azuread_application.agent[required_resource_access.key].client_id
+      resource_access {
+        id   = random_uuid.agent_scope[required_resource_access.key].result
+        type = "Scope"
+      }
+    }
+  }
+}
+
+resource "azuread_service_principal" "botabot" {
+  client_id = azuread_application.botabot.client_id
+  owners    = local.owners
+}
+
+# Admin consent so sign-in doesn't stop at a consent screen.
+resource "azuread_service_principal_delegated_permission_grant" "botabot_graph" {
+  service_principal_object_id          = azuread_service_principal.botabot.object_id
+  resource_service_principal_object_id = data.azuread_service_principal.msgraph.object_id
+  claim_values                         = local.graph_oidc
+}
+
+resource "azuread_service_principal_delegated_permission_grant" "botabot_agent" {
+  for_each                             = var.agents
+  service_principal_object_id          = azuread_service_principal.botabot.object_id
+  resource_service_principal_object_id = azuread_service_principal.agent[each.key].object_id
+  claim_values                         = ["access_as_user"]
+}
+
+# ---------------------------------------------------------------------------
+# Outputs for the cluster scripts and for Botabot
+# ---------------------------------------------------------------------------
+
+locals {
+  agent_outputs = {
+    for k, ns_name in var.agents : k => {
+      agent     = ns_name
+      client_id = azuread_application.agent[k].client_id
+      scope     = "api://${azuread_application.agent[k].client_id}/access_as_user"
+    }
+  }
+}
+
+# Consumed by lab/up.sh (gateway JWT + authorization policy).
+resource "local_file" "lab_json" {
+  filename        = "${path.module}/../out/lab.json"
+  file_permission = "0644"
+  content = jsonencode({
+    tenant_id          = local.tenant_id
+    issuer             = "https://login.microsoftonline.com/${local.tenant_id}/v2.0"
+    jwks_uri           = "https://login.microsoftonline.com/${local.tenant_id}/discovery/v2.0/keys"
+    operators_group_id = azuread_group.operators.object_id
+    botabot_client_id  = azuread_application.botabot.client_id
+    whoami = {
+      client_id = azuread_application.whoami.client_id
+      scope     = "api://${azuread_application.whoami.client_id}/access_as_user"
+    }
+    agents = local.agent_outputs
+  })
+}
+
+# Consumed by Botabot (copy to ~/.config/botabot/auth.json; lab/up.sh does this).
+resource "local_file" "botabot_auth" {
+  filename        = "${path.module}/../out/botabot-auth.json"
+  file_permission = "0644"
+  content = jsonencode({
+    tenant_id = local.tenant_id
+    client_id = azuread_application.botabot.client_id
+    agent_scopes = {
+      for k, a in local.agent_outputs : a.agent => a.scope
+    }
+  })
+}
+
+# Agent credentials for the OBO phase, as a dotenv file for `kubectl create secret`.
+resource "local_sensitive_file" "agent_secrets" {
+  filename        = "${path.module}/../out/agent-secrets.env"
+  file_permission = "0600"
+  content = join("\n", concat(
+    ["AZURE_TENANT_ID=${local.tenant_id}"],
+    flatten([for k, _ in var.agents : [
+      "AGENT_${upper(k)}_CLIENT_ID=${azuread_application.agent[k].client_id}",
+      "AGENT_${upper(k)}_CLIENT_SECRET=${azuread_application_password.agent[k].value}",
+    ]]),
+  ["WHOAMI_SCOPE=api://${azuread_application.whoami.client_id}/access_as_user", ""]))
+}
+
+output "tenant_id" {
+  value = local.tenant_id
+}
+
+output "botabot_client_id" {
+  value = azuread_application.botabot.client_id
+}
+
+output "operators_group_id" {
+  value = azuread_group.operators.object_id
+}
+
+output "agents" {
+  value = local.agent_outputs
+}
+
+output "outsider_upn" {
+  value = var.create_outsider ? azuread_user.outsider[0].user_principal_name : null
+}
+
+output "outsider_password" {
+  value     = var.create_outsider ? random_password.outsider[0].result : null
+  sensitive = true
+}

@@ -1,0 +1,161 @@
+//! Session backends.
+//!
+//! Every backend turns a [`SessionConfig`] into a running agent and exposes it
+//! through the same pair of channels: the UI sends [`SessionCommand`]s and
+//! receives normalized [`SessionEvent`]s. The UI never knows which transport
+//! is underneath.
+
+mod kagent;
+pub mod stream_json;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackendKind {
+    /// Spawn the `claude` CLI headless and speak stream-json to it directly.
+    #[default]
+    ClaudeCli,
+    /// Run `sidecar/sdk-bridge.mjs`, which drives `@anthropic-ai/claude-agent-sdk`.
+    AgentSdk,
+    /// Talk A2A (JSON-RPC over HTTP) to an agent hosted by kagent in Kubernetes.
+    Kagent,
+}
+
+impl BackendKind {
+    pub const ALL: [BackendKind; 3] = [Self::ClaudeCli, Self::AgentSdk, Self::Kagent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "Claude Code CLI",
+            Self::AgentSdk => "Agent SDK",
+            Self::Kagent => "kagent (A2A)",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "CLI",
+            Self::AgentSdk => "SDK",
+            Self::Kagent => "kagent",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PermissionMode {
+    /// Every tool that needs permission is routed to the UI for approval.
+    #[default]
+    Default,
+    AcceptEdits,
+    Plan,
+    BypassPermissions,
+}
+
+impl PermissionMode {
+    pub const ALL: [PermissionMode; 4] = [
+        Self::Default,
+        Self::AcceptEdits,
+        Self::Plan,
+        Self::BypassPermissions,
+    ];
+
+    pub fn as_cli(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Ask",
+            Self::AcceptEdits => "Accept edits",
+            Self::Plan => "Plan",
+            Self::BypassPermissions => "Bypass",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SessionConfig {
+    pub name: String,
+    pub backend: BackendKind,
+    /// Working directory (CLI/SDK).
+    pub cwd: String,
+    /// Model alias or id; empty means the CLI default.
+    pub model: String,
+    pub permission_mode: PermissionMode,
+    /// Claude session id to resume (CLI/SDK), or A2A contextId (kagent).
+    pub resume: Option<String>,
+    /// kagent: base URL of the controller, e.g. http://127.0.0.1:8083
+    #[serde(default)]
+    pub kagent_url: String,
+    /// kagent: "namespace/agent-name"
+    #[serde(default)]
+    pub kagent_agent: String,
+}
+
+/// Commands from the UI to a running session.
+#[derive(Debug)]
+pub enum SessionCommand {
+    Prompt(String),
+    Permission {
+        request_id: String,
+        allow: bool,
+        input: Value,
+    },
+    Interrupt,
+    Stop,
+}
+
+/// Normalized events from any backend to the UI.
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    Started {
+        session_id: Option<String>,
+        model: Option<String>,
+    },
+    /// The backend learned or changed its resumable id.
+    SessionId(String),
+    AssistantText(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        is_error: bool,
+        text: String,
+    },
+    PermissionRequest {
+        request_id: String,
+        tool_name: String,
+        input: Value,
+        description: Option<String>,
+    },
+    Notice(String),
+    TurnFinished {
+        is_error: bool,
+        cost_usd: Option<f64>,
+        duration_ms: Option<u64>,
+    },
+    Stderr(String),
+    Exited(Option<i32>),
+}
+
+pub struct SessionHandle {
+    pub commands: async_channel::Sender<SessionCommand>,
+    pub events: async_channel::Receiver<SessionEvent>,
+}
+
+pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
+    match config.backend {
+        BackendKind::ClaudeCli => stream_json::spawn_cli(config),
+        BackendKind::AgentSdk => stream_json::spawn_sdk_bridge(config),
+        BackendKind::Kagent => kagent::spawn(config),
+    }
+}

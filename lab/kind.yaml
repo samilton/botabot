@@ -1,0 +1,8 @@
+# kind cluster for the Botabot lab. The node image is pinned to a Kubernetes
+# version agentgateway 1.7 supports (1.32–1.37).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: botabot-lab
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0
