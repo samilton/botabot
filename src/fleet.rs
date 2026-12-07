@@ -128,6 +128,9 @@ impl Fleet {
             }
         }));
 
+        theme::sync(window, cx);
+        subs.push(cx.observe_window_appearance(window, |_, window, cx| theme::sync(window, cx)));
+
         // Repaint once a second so "working 12s" style timers advance.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
@@ -457,7 +460,7 @@ enum Kind {
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<gpui::Div> {
     let (bg, hover, fg) = match kind {
-        Kind::Primary => (theme::accent(), theme::accent_hover(), theme::bg()),
+        Kind::Primary => (theme::accent(), theme::accent_hover(), theme::on_accent()),
         Kind::Ghost => (theme::panel_bg(), theme::hover_bg(), theme::text()),
         Kind::Danger => (theme::panel_bg(), theme::hover_bg(), theme::red()),
     };
@@ -655,9 +658,25 @@ impl Fleet {
             .child(
                 div()
                     .p_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .text_xs()
                     .text_color(theme::text_faint())
-                    .child("Ctrl/⌘-N new · Alt-↑/↓ switch · Ctrl/⌘-. interrupt"),
+                    .child("Ctrl/⌘-N new · Alt-↑/↓ switch · Ctrl/⌘-. interrupt")
+                    .child({
+                        let appearance = theme::appearance(cx);
+                        div()
+                            .id("appearance")
+                            .flex_none()
+                            .px_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::hover_bg()).text_color(theme::text()))
+                            .child(format!("◐ {}", appearance.label()))
+                            .on_click(move |_, window, cx| theme::set_appearance(appearance.next(), window, cx))
+                    }),
             )
     }
 
