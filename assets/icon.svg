@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Botabot: one bot out front, its fleet behind. Source for assets/icon.icns and assets/icon.ico
+       (regenerate with scripts/make-icons.sh). Tile follows the macOS icon grid: 824px, 100px inset. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2e38"/>
+      <stop offset="1" stop-color="#14161b"/>
+    </linearGradient>
+    <linearGradient id="clay" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8896a"/>
+      <stop offset="1" stop-color="#c9603f"/>
+    </linearGradient>
+    <linearGradient id="slate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5262"/>
+      <stop offset="1" stop-color="#363c48"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="tileClip">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- tile -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+
+  <g clip-path="url(#tileClip)">
+    <!-- fleet: two bots behind -->
+    <g fill="url(#slate)">
+      <line x1="300" y1="330" x2="300" y2="282" stroke="#4a5262" stroke-width="14" stroke-linecap="round"/>
+      <circle cx="300" cy="272" r="20"/>
+      <rect x="182" y="330" width="236" height="200" rx="58"/>
+      <line x1="724" y1="330" x2="724" y2="282" stroke="#4a5262" stroke-width="14" stroke-linecap="round"/>
+      <circle cx="724" cy="272" r="20"/>
+      <rect x="606" y="330" width="236" height="200" rx="58"/>
+    </g>
+    <g fill="#1b1e25">
+      <rect x="226" y="404" width="44" height="54" rx="16"/>
+      <rect x="330" y="404" width="44" height="54" rx="16"/>
+      <rect x="650" y="404" width="44" height="54" rx="16"/>
+      <rect x="754" y="404" width="44" height="54" rx="16"/>
+    </g>
+
+    <!-- lead bot -->
+    <g filter="url(#shadow)">
+      <line x1="512" y1="430" x2="512" y2="352" stroke="#e8896a" stroke-width="22" stroke-linecap="round"/>
+      <circle cx="512" cy="338" r="34" fill="url(#clay)"/>
+      <rect x="318" y="430" width="388" height="328" rx="96" fill="url(#clay)"/>
+    </g>
+    <!-- face plate -->
+    <rect x="368" y="486" width="288" height="176" rx="64" fill="#1b1e25"/>
+    <!-- eyes -->
+    <rect x="420" y="530" width="62" height="86" rx="26" fill="#f6efe9"/>
+    <rect x="542" y="530" width="62" height="86" rx="26" fill="#f6efe9"/>
+    <circle cx="462" cy="552" r="10" fill="#ffffff" opacity="0.9"/>
+    <circle cx="584" cy="552" r="10" fill="#ffffff" opacity="0.9"/>
+    <!-- highlight along the head's top edge -->
+    <rect x="360" y="446" width="304" height="14" rx="7" fill="#ffffff" opacity="0.18"/>
+  </g>
+</svg>

@@ -27,7 +27,9 @@
       src = pkgs: pkgs.lib.cleanSourceWith {
         src = ./.;
         filter = path: type:
-          (crane.mkLib pkgs).filterCargoSources path type;
+          (crane.mkLib pkgs).filterCargoSources path type
+          # build.rs embeds the icon into Windows builds.
+          || builtins.match ".*/assets(/.*)?" path != null;
       };
 
       # Libraries gpui needs on Linux. Most are dlopen()ed at runtime, so they
@@ -91,8 +93,9 @@
                 "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (linuxRuntimeLibs pkgs)}"}
           '' + lib.optionalString stdenv.hostPlatform.isDarwin ''
             app=$out/Applications/Botabot.app/Contents
-            mkdir -p $app/MacOS
+            mkdir -p $app/MacOS $app/Resources
             ln -s $out/bin/botabot $app/MacOS/Botabot
+            cp ${./assets/icon.icns} $app/Resources/icon.icns
             cat > $app/Info.plist <<PLIST
             <?xml version="1.0" encoding="UTF-8"?>
             <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -101,6 +104,7 @@
               <key>CFBundleIdentifier</key><string>dev.botabot.Botabot</string>
               <key>CFBundleExecutable</key><string>Botabot</string>
               <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleIconFile</key><string>icon</string>
               <key>CFBundleShortVersionString</key><string>0.1.0</string>
               <key>NSHighResolutionCapable</key><true/>
               <key>LSMinimumSystemVersion</key><string>11.0</string>

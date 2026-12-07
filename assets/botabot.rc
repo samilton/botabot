@@ -1,0 +1,3 @@
+// Windows resources for botabot.exe: the icon Explorer, the taskbar and Alt-Tab show.
+// The first icon resource is the one Windows uses for the .exe.
+1 ICON "icon.ico"
