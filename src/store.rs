@@ -32,3 +32,40 @@ pub fn save(configs: &[SessionConfig]) {
         Err(e) => log::warn!("could not serialize fleet: {e}"),
     }
 }
+
+/// App-wide preferences, kept next to the fleet in `settings.json`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub appearance: crate::theme::Appearance,
+}
+
+fn settings_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("BOTABOT_SETTINGS_FILE") {
+        return Some(PathBuf::from(p));
+    }
+    Some(dirs::config_dir()?.join("botabot").join("settings.json"))
+}
+
+pub fn load_settings() -> Settings {
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &Settings) {
+    let Some(p) = settings_path() else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(settings) {
+        Ok(json) => {
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+        Err(e) => log::warn!("could not serialize settings: {e}"),
+    }
+}

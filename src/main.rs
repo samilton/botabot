@@ -16,7 +16,7 @@ fn main() {
 
     gpui_platform::application().with_assets(ely_core::Assets).run(|cx: &mut App| {
         ely_core::init(cx).expect("Ely failed to start");
-        theme::install_ely(cx);
+        theme::install(cx);
         fleet::bind_keys(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
