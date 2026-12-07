@@ -39,16 +39,5 @@ opt-level = 2
 lto = "thin"
 strip = true
 
-# gpui only precompiles its HLSL shaders when the *build host* is Windows.
-# When cross-compiling from Linux we keep debug-assertions on for gpui so it
-# compiles the shaders at runtime via D3DCompile instead. Harmless elsewhere.
-[profile.release.package.gpui-pre]
-debug-assertions = true
-
-# gpui gates some code on `debug_assertions` and expects its proc-macro crate to agree.
-# Proc-macros (gpui_macros) are built with the build-override profile.
-[profile.release.build-override]
-debug-assertions = true
-
 [build-dependencies]
 embed-resource = "3.0.12"
