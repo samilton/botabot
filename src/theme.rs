@@ -36,3 +36,23 @@ pub fn with_alpha(c: Rgba, a: f32) -> Hsla {
     h.a = a;
     h
 }
+
+/// Dark mode for Ely's widgets, with the tokens its inputs read set to this palette.
+pub fn install_ely(cx: &mut gpui::App) {
+    use ely_core::theme::{Mode, Palette, Theme};
+    let mut p = Palette::dark(false);
+    p.bg = bg().into();
+    p.surface = input_bg().into();
+    p.sunken = input_bg().into();
+    p.hover = hover_bg().into();
+    p.border = border().into();
+    p.border_strong = border().into();
+    p.fg = text().into();
+    p.fg_muted = text_muted().into();
+    p.fg_subtle = text_faint().into();
+    p.focus = accent().into();
+    p.selection = selection().into();
+    p.danger = red().into();
+    Theme::set_palette(Mode::Dark, Some(p), cx);
+    Theme::set_mode_now(Mode::Dark, cx);
+}

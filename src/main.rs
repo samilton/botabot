@@ -7,16 +7,16 @@ mod fleet;
 mod history;
 mod session;
 mod store;
-mod text_input;
 mod theme;
 
-use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    Application::new().run(|cx: &mut App| {
-        text_input::bind_keys(cx);
+    gpui_platform::application().with_assets(ely_core::Assets).run(|cx: &mut App| {
+        ely_core::init(cx).expect("Ely failed to start");
+        theme::install_ely(cx);
         fleet::bind_keys(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
@@ -34,7 +34,7 @@ fn main() {
         )
         .expect("failed to open window");
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }

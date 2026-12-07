@@ -2,11 +2,17 @@
 name = "botabot"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 description = "A GPUI desktop app for managing a fleet of Claude Code sessions"
 license = "Apache-2.0"
 
 [dependencies]
-gpui = "0.2.2"
+# GPUI via the gpui-pre fork, pinned to the version ely-core is built against.
+gpui = { package = "gpui-pre", version = "=0.3.10" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
+ely-core = { version = "0.2", features = ["platform"] }
+ely-chat = "0.1"   # StreamingMarkdown for assistant replies
+ely-agent = "0.1"  # ToolCallCard for tool calls
 anyhow = "1"
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }
@@ -24,7 +30,7 @@ env_logger = "0.11"
 default = []
 # Compile gpui's Metal shaders at runtime instead of with `xcrun metal`.
 # Nix/darwin builds use this because the Metal compiler ships with Xcode, not the SDK.
-runtime-shaders = ["gpui/runtime_shaders"]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [profile.dev.package."*"]
 opt-level = 2
@@ -36,10 +42,13 @@ strip = true
 # gpui only precompiles its HLSL shaders when the *build host* is Windows.
 # When cross-compiling from Linux we keep debug-assertions on for gpui so it
 # compiles the shaders at runtime via D3DCompile instead. Harmless elsewhere.
-[profile.release.package.gpui]
+[profile.release.package.gpui-pre]
 debug-assertions = true
 
 # gpui gates some code on `debug_assertions` and expects its proc-macro crate to agree.
 # Proc-macros (gpui_macros) are built with the build-override profile.
 [profile.release.build-override]
 debug-assertions = true
+
+[build-dependencies]
+embed-resource = "3.0.12"
