@@ -140,10 +140,10 @@ Mac app on any Apple Silicon Mac or [nix-darwin linux-builder / remote builder](
 setup, and uses GPUI's `runtime_shaders` feature so it doesn't need Xcode's `metal` compiler.
 Intel Macs aren't covered because nixpkgs 26.11 dropped `x86_64-darwin`.
 
-Why Windows works: GPUI only precompiles its HLSL shaders when the *build host* is Windows.
-`Cargo.toml` turns on `debug-assertions` for the `gpui` package in release builds so it
-compiles them at runtime with `D3DCompile` (in `d3dcompiler_47.dll`, which ships with
-Windows 10/11).
+Why the Windows release is built natively: gpui-pre's `gpui-pre-windows` precompiles its HLSL
+shaders in its build script on a Windows host, and the library expects those precompiled bytes in
+release builds. The old cross-build trick (turning on `debug-assertions` for gpui so shaders compile
+at runtime) breaks that pairing under gpui-pre, so it was removed.
 
 ## Known gaps / next steps
 
