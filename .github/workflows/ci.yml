@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Xcode 26 ships the Metal compiler as a separate download. If it can't be fetched,
+      # fall back to compiling GPUI's shaders at runtime so CI still tests everything else.
+      - name: Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          xcodebuild -downloadComponent MetalToolchain \
+            || echo "FEATURES=runtime-shaders" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --locked ${FEATURES:+--features "$FEATURES"}

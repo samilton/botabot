@@ -11,18 +11,33 @@ use gpui::{
 use crate::backend::{BackendKind, PermissionMode, SessionConfig};
 use crate::session::{Entry, Session, Status, truncate};
 use crate::history::{self, PastSession};
-use crate::text_input::{Changed, Submitted, TextInput};
+use ely_agent::ToolCallCard;
+use ely_chat::{StepState, StreamingMarkdown};
+use ely_core::forms::{Input, InputEvent, TextInput};
 use crate::{auth, store, theme};
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit]);
 
+/// Key context around the session prompt, so Enter sends there instead of adding a line.
+const PROMPT_CONTEXT: &str = "BotabotPrompt";
+
+/// The platform's primary modifier on `key`: cmd on macOS, ctrl elsewhere.
+macro_rules! secondary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
+    };
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("secondary-n", NewSession, None),
+        // Ely's multi-line input inserts a newline on Enter; in the prompt, Enter sends and
+        // Shift-Enter (Ely's own binding) adds a line.
+        KeyBinding::new("enter", ely_core::forms::Submit, Some("BotabotPrompt > ElyInput")),
+        KeyBinding::new(secondary!("n"), NewSession, None),
         KeyBinding::new("alt-down", NextSession, None),
         KeyBinding::new("alt-up", PrevSession, None),
-        KeyBinding::new("secondary-.", InterruptSession, None),
-        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new(secondary!("."), InterruptSession, None),
+        KeyBinding::new(secondary!("q"), Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
@@ -67,15 +82,25 @@ impl Focusable for Fleet {
 
 impl Fleet {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let prompt = cx.new(|cx| TextInput::new("Message this session…  (Enter to send)", cx));
-        let mk = |ph: &'static str, cx: &mut Context<Self>| cx.new(|cx| TextInput::new(ph, cx));
+        let prompt = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .multi_line(1, 10)
+                .placeholder("Message this session…  (Enter to send, Shift-Enter for a new line)")
+        });
+        let mk = |ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| TextInput::new(window, cx).placeholder(ph))
+        };
         let form = NewSessionForm {
-            name: mk("e.g. api-refactor", cx),
-            cwd: mk("~/Projects/my-repo", cx),
-            model: mk("default (e.g. opus, sonnet, haiku)", cx),
-            kagent_url: mk("http://127.0.0.1:8083", cx),
-            kagent_agent: mk("kagent/k8s-agent", cx),
-            first_prompt: mk("Optional first prompt", cx),
+            name: mk("e.g. api-refactor", window, cx),
+            cwd: mk("~/Projects/my-repo", window, cx),
+            model: mk("default (e.g. opus, sonnet, haiku)", window, cx),
+            kagent_url: mk("http://127.0.0.1:8083", window, cx),
+            kagent_agent: mk("kagent/k8s-agent", window, cx),
+            first_prompt: cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .multi_line(3, 10)
+                    .placeholder("Optional first prompt  (⌘/Ctrl-Enter to start)")
+            }),
             backend: BackendKind::ClaudeCli,
             mode: PermissionMode::Default,
             error: None,
@@ -84,14 +109,24 @@ impl Fleet {
             form.cwd.update(cx, |i, cx| i.set_text(cwd.display().to_string(), cx));
         }
 
-        let mut subs = vec![cx.subscribe(&prompt, |this, _, _: &Submitted, cx| this.send_prompt(cx))];
+        let mut subs = vec![cx.subscribe(&prompt, |this, _, e: &InputEvent, cx| {
+            if *e == InputEvent::Submit {
+                this.send_prompt(cx)
+            }
+        })];
         for input in [&form.name, &form.cwd, &form.model, &form.kagent_url, &form.kagent_agent, &form.first_prompt] {
-            subs.push(cx.subscribe_in(input, window, |this, _, _: &Submitted, window, cx| {
-                this.create_session(window, cx)
+            subs.push(cx.subscribe_in(input, window, |this, _, e: &InputEvent, window, cx| {
+                if *e == InputEvent::Submit {
+                    this.create_session(window, cx)
+                }
             }));
         }
 
-        subs.push(cx.subscribe(&form.cwd, |this, _, _: &Changed, cx| this.refresh_past(cx)));
+        subs.push(cx.subscribe(&form.cwd, |this, _, e: &InputEvent, cx| {
+            if *e == InputEvent::Changed {
+                this.refresh_past(cx)
+            }
+        }));
 
         // Repaint once a second so "working 12s" style timers advance.
         let ticker = cx.spawn(async move |this, cx| {
@@ -312,14 +347,14 @@ impl Fleet {
             s.unread = false;
             s.scroll.scroll_to_bottom();
         });
-        window.focus(&self.prompt.focus_handle(cx));
+        window.focus(&self.prompt.focus_handle(cx), cx);
         cx.notify();
     }
 
     fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
         self.form.error = None;
-        window.focus(&self.form.name.focus_handle(cx));
+        window.focus(&self.form.name.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -354,7 +389,7 @@ impl Fleet {
             }
         });
         for input in [&self.form.name, &self.form.first_prompt] {
-            input.update(cx, |i, cx| i.clear(cx));
+            input.update(cx, |i, cx| i.set_text("", cx));
         }
         self.save(cx);
         self.select(self.sessions.len() - 1, window, cx);
@@ -380,7 +415,7 @@ impl Fleet {
         }
         let Some(session) = self.current().cloned() else { return };
         session.update(cx, |s, cx| s.send_prompt(text, cx));
-        self.prompt.update(cx, |i, cx| i.clear(cx));
+        self.prompt.update(cx, |i, cx| i.set_text("", cx));
     }
 
     fn on_new(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
@@ -490,7 +525,7 @@ fn field(label: &'static str, input: &Entity<TextInput>) -> gpui::Div {
         .flex_col()
         .gap_1()
         .child(div().text_xs().text_color(theme::text_muted()).child(label))
-        .child(input.clone())
+        .child(Input::new(input))
 }
 
 impl Fleet {
@@ -632,14 +667,14 @@ impl Fleet {
             chip(("backend", i), b.label(), f.backend == b)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.form.backend = b;
-                    window.focus(&this.form.name.focus_handle(cx));
+                    window.focus(&this.form.name.focus_handle(cx), cx);
                     cx.notify();
                 }))
         });
         let modes = PermissionMode::ALL.iter().enumerate().map(|(i, &m)| {
             chip(("mode", i), m.label(), f.mode == m).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.form.mode = m;
-                window.focus(&this.form.first_prompt.focus_handle(cx));
+                window.focus(&this.form.first_prompt.focus_handle(cx), cx);
                 cx.notify();
             }))
         });
@@ -865,7 +900,9 @@ impl Fleet {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.remove_current(window, cx))),
             );
 
-        let entries: Vec<AnyElement> = s.transcript.iter().map(render_entry).collect();
+        let sid = session.entity_id().as_u64();
+        let entries: Vec<AnyElement> =
+            s.transcript.iter().enumerate().map(|(ix, e)| render_entry(sid, ix, e)).collect();
         let transcript = div()
             .id("transcript")
             .flex_1()
@@ -945,7 +982,7 @@ impl Fleet {
             .flex()
             .gap_2()
             .items_center()
-            .child(div().flex_1().child(self.prompt.clone()))
+            .child(div().flex_1().key_context(PROMPT_CONTEXT).child(Input::new(&self.prompt)))
             .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_prompt(cx))));
 
         div()
@@ -961,7 +998,12 @@ impl Fleet {
     }
 }
 
-fn render_entry(entry: &Entry) -> AnyElement {
+/// Most of a tool result the card shows; Claude's own transcript has the rest.
+const TOOL_RESULT_LIMIT: usize = 8_000;
+
+/// `sid` and `ix` key each entry's element state (an open tool card stays open) per session.
+fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
+    let id = SharedString::from(format!("entry-{sid}-{ix}"));
     match entry {
         Entry::User(text) => div()
             .flex()
@@ -976,46 +1018,21 @@ fn render_entry(entry: &Entry) -> AnyElement {
                     .child(text.clone()),
             )
             .into_any_element(),
-        Entry::Assistant(text) => div().text_color(theme::text()).child(text.clone()).into_any_element(),
+        Entry::Assistant(text) => div()
+            .text_color(theme::text())
+            .child(StreamingMarkdown::new(id, text.clone(), false))
+            .into_any_element(),
         Entry::Tool { name, summary, result, .. } => {
-            let (mark, color) = match result {
-                None => ("…", theme::blue()),
-                Some((false, _)) => ("✓", theme::green()),
-                Some((true, _)) => ("✗", theme::red()),
+            let state = match result {
+                None => StepState::Working,
+                Some((false, _)) => StepState::Done,
+                Some((true, _)) => StepState::Failed,
             };
-            let preview = result.as_ref().map(|(_, text)| {
-                let lines: Vec<&str> = text.lines().take(6).collect();
-                let more = text.lines().count().saturating_sub(6);
-                let mut p = truncate(&lines.join("\n"), 600);
-                if more > 0 {
-                    p.push_str(&format!("\n… {more} more lines"));
-                }
-                p
-            });
-            div()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(theme::tool_bg())
-                .border_1()
-                .border_color(theme::border())
-                .font_family(theme::mono())
-                .text_xs()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(div().text_color(color).child(mark))
-                        .child(div().text_color(theme::accent()).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                        .child(div().flex_1().text_color(theme::text_muted()).truncate().child(summary.clone())),
-                )
-                .when_some(preview.filter(|p| !p.trim().is_empty()), |d, p| {
-                    d.child(div().pl_4().text_color(theme::text_faint()).child(p))
-                })
-                .into_any_element()
+            let mut card = ToolCallCard::new(id, name.clone(), state).summary(summary.clone());
+            if let Some((_, text)) = result.as_ref().filter(|(_, t)| !t.trim().is_empty()) {
+                card = card.result(truncate(text, TOOL_RESULT_LIMIT));
+            }
+            card.into_any_element()
         }
         Entry::Notice(text) => div().text_xs().text_color(theme::text_faint()).child(text.clone()).into_any_element(),
         Entry::Error(text) => div()
