@@ -57,8 +57,21 @@ cargo run
 
 or just `nix run`.
 
+**macOS:** the build compiles GPUI's Metal shaders with Xcode's `metal` tool, which Xcode 26 ships as a
+separate download: `xcodebuild -downloadComponent MetalToolchain`. Until that's installed, add
+`--features runtime-shaders` to any cargo command. To run it as a real app with its icon in the Dock:
+
+```sh
+cargo build --release --features runtime-shaders
+scripts/macos-bundle.sh target/release/botabot dist && scripts/macos-sign.sh dist/Botabot.app
+open dist/Botabot.app
+```
+
 Keys: **Ctrl/⌘-N** new session · **Alt-↑/↓** switch session · **Ctrl/⌘-.** interrupt ·
-**Enter** send · **Tab** next field.
+**Enter** send · **Shift-Enter** new line · **Tab** next field.
+
+The icon is `assets/icon.svg`. After editing it, run `scripts/make-icons.sh` to regenerate the
+`.icns` and `.ico` files, and commit them.
 
 ### kagent
 
@@ -83,6 +96,12 @@ requests carry a token for that agent's API scope. `BOTABOT_KAGENT_TOKEN` still 
 | `BOTABOT_KAGENT_TOKEN` | Bearer token for kagent |
 | `BOTABOT_FLEET_FILE` | Where the fleet is persisted |
 | `RUST_LOG=debug` | Also logs CLI stderr |
+
+## Signed release builds
+
+GitHub Actions builds portable, signed zips on every `v*` tag: a notarized `Botabot.app` for Apple
+Silicon, and a signed `botabot.exe` for Windows (no installer, no admin). CI runs the tests on macOS and
+Windows for every push and PR. Setup for the signing secrets: [docs/release-signing.md](docs/release-signing.md).
 
 ## Nix builds and cross-compiling
 
@@ -109,7 +128,9 @@ nix run --impure github:nix-community/nixGL#nixVulkanIntel  -- ./result/bin/bota
 
 or just `cargo build --release` against your system libraries. On NixOS it works as-is.
 
-**Windows status:** the cross-built `.exe` links and starts. Under Wine it creates a D3D11.1
+**Windows status:** the mingw cross-build below predates the move to `gpui-pre` (for Ely) and may need
+rework, since gpui-pre moved Windows support into `gpui-pre-windows`. Release `.exe`s are built natively on
+GitHub's Windows runners instead. Under gpui 0.2, the cross-built `.exe` linked and started. Under Wine it creates a D3D11.1
 device, then stops at "Error creating DirectWriteTextSystem", a Wine DirectWrite limitation.
 It hasn't been run on real Windows yet.
 
@@ -126,8 +147,7 @@ Windows 10/11).
 
 ## Known gaps / next steps
 
-* Transcript text isn't selectable or copyable yet, and markdown renders as plain text.
-* Text input is single-line (pasted newlines become spaces).
+* Transcript text isn't selectable yet (code blocks have a copy button).
 * Assistant text appears per content block. Streaming deltas
   (`--include-partial-messages`) would make it feel live.
 * "Allow always" (send `permission_suggestions` back as `updatedPermissions`), a model

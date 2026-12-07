@@ -1,0 +1,140 @@
+# Portable, signed builds:
+#   macOS:   botabot-macos-arm64.zip    Botabot.app, Developer ID signed + notarized
+#   Windows: botabot-windows-x64.zip    botabot.exe (Artifact Signing) + sidecar/ sources
+#
+# Runs on a v* tag (and drafts a GitHub release), or by hand from the Actions tab (artifacts only).
+# Signing steps are skipped when their secrets aren't set, so unsigned builds still come out.
+# Setup: docs/release-signing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Precompiled shaders are preferred for releases; runtime compilation is the fallback.
+      - name: Metal toolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain \
+            || { echo "::warning::Metal toolchain unavailable; using runtime shaders"; \
+                 echo "FEATURES=runtime-shaders" >> "$GITHUB_ENV"; }
+
+      - name: Build
+        run: cargo build --release --locked ${FEATURES:+--features "$FEATURES"}
+
+      - name: Bundle
+        run: scripts/macos-bundle.sh target/release/botabot dist
+
+      - name: Sign and notarize
+        run: scripts/macos-sign.sh dist/Botabot.app
+
+      - name: Zip
+        run: ditto -c -k --keepParent dist/Botabot.app dist/botabot-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: botabot-macos-arm64
+          path: dist/botabot-macos-arm64.zip
+          if-no-files-found: error
+
+  windows:
+    # artifact-signing-action supports windows-2025 and windows-2022 runners.
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write # OIDC login to Azure for Artifact Signing
+    env:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: Stage portable folder
+        shell: bash
+        run: |
+          mkdir -p dist/botabot/sidecar
+          cp target/release/botabot.exe dist/botabot/
+          cp sidecar/package.json sidecar/package-lock.json sidecar/sdk-bridge.mjs dist/botabot/sidecar/
+          cp README.md dist/botabot/
+
+      - name: Azure login
+        if: env.AZURE_CLIENT_ID != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign botabot.exe
+        if: env.AZURE_CLIENT_ID != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\botabot\botabot.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Botabot
+
+      - name: Check signature
+        if: env.AZURE_CLIENT_ID != ''
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature dist\botabot\botabot.exe
+          $sig | Format-List Status, StatusMessage, SignerCertificate
+          if ($sig.Status -ne 'Valid') { throw "botabot.exe signature: $($sig.Status)" }
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\botabot -DestinationPath dist\botabot-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: botabot-windows-x64
+          path: dist/botabot-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip \
+            --repo "$GITHUB_REPOSITORY" --draft --generate-notes --title "Botabot $GITHUB_REF_NAME"
