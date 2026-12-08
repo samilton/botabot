@@ -243,6 +243,86 @@ fn parse_agent_list(text: &str) -> anyhow::Result<Vec<String>> {
     Ok(agents)
 }
 
+/// A kagent 1.x session's earlier turns, replayed as the events a live session produces:
+/// each turn's prompt, then its reply (text, tool calls and results) in order.
+pub fn load_history(config: &SessionConfig) -> anyhow::Result<Vec<SessionEvent>> {
+    let Some(context) = config.resume.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let target = target(config)?;
+    let token = bearer(config.kagent_agent.trim())?;
+    let (proto, _) = detect(&target, token.as_deref())?;
+    if proto != Proto::V1 {
+        return Err(anyhow!("restoring history needs kagent 1.x"));
+    }
+    let mut tasks = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let body = rpc("ListTasks", json!({
+            "contextId": context,
+            "historyLength": 100,
+            "includeArtifacts": true,
+            "pageSize": 100,
+            "pageToken": page_token,
+        }));
+        let mut resp = post(&target.endpoint(proto), &body, false, token.as_deref(), proto)?;
+        let reply: Value = resp.body_mut().read_json()?;
+        if let Some(err) = reply.get("error") {
+            return Err(anyhow!("kagent couldn't list this session's turns: {err}"));
+        }
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
+        tasks.extend(result.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default());
+        page_token = result.get("nextPageToken").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if page_token.is_empty() {
+            break;
+        }
+    }
+    if tasks.is_empty() {
+        return Err(anyhow!(
+            "kagent has no turns for session {context}; it may have been deleted with its agent"
+        ));
+    }
+    Ok(replay_tasks(tasks))
+}
+
+/// Turns A2A 1.0 tasks (one per turn) into session events, oldest turn first.
+fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
+    let when = |t: &Value| t.pointer("/status/timestamp").and_then(Value::as_str).unwrap_or_default().to_owned();
+    tasks.sort_by_key(when);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for task in tasks {
+        for message in task.get("history").and_then(Value::as_array).into_iter().flatten() {
+            if message.get("role").and_then(Value::as_str) != Some("ROLE_USER") {
+                continue;
+            }
+            let text: Vec<&str> = message
+                .get("parts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            if !text.is_empty() {
+                out.push(SessionEvent::UserPrompt(text.join("\n")));
+            }
+        }
+        let ids = json!({"taskId": task.get("id"), "contextId": task.get("contextId")});
+        for artifact in task.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
+            let mut update = ids.clone();
+            update["artifact"] = artifact.clone();
+            out.extend(translate(&from_v1(&json!({"artifactUpdate": update})), &shared, &mut seen, true));
+        }
+        // Say how a turn ended when it didn't finish normally.
+        let mut status = ids.clone();
+        status["status"] = json!({"state": task.pointer("/status/state").cloned().unwrap_or(Value::Null)});
+        out.extend(translate(&from_v1(&json!({"statusUpdate": status})), &shared, &mut seen, true));
+    }
+    out.retain(|e| !matches!(e, SessionEvent::SessionId(_)));
+    out
+}
+
 fn target(config: &SessionConfig) -> anyhow::Result<Target> {
     let base = config.kagent_url.trim().trim_end_matches('/');
     let base = if base.is_empty() { "http://127.0.0.1:8083" } else { base };
@@ -593,6 +673,62 @@ mod tests {
         c.kagent_url = "https://kagent.example.com/".into();
         c.kagent_agent = "helm-agent".into();
         assert_eq!(target(&c).unwrap().endpoint(Proto::V0), "https://kagent.example.com/api/a2a/kagent/helm-agent/");
+    }
+
+    /// Two turns as kagent 1.0.1's ListTasks returns them (newest first): the prompts come
+    /// back, replies join their chunks, tool calls pair with their results, and a failed turn
+    /// says so.
+    #[test]
+    fn replays_tasks_in_order() {
+        let tasks: Vec<Value> = serde_json::from_str(r#"[
+          {"id":"t2","contextId":"c","status":{"state":"TASK_STATE_FAILED","timestamp":"2026-12-08T19:40:00Z"},
+           "history":[{"role":"ROLE_USER","parts":[{"text":"second"}]}],"artifacts":[]},
+          {"id":"t1","contextId":"c","status":{"state":"TASK_STATE_COMPLETED","timestamp":"2026-12-08T19:35:00Z"},
+           "history":[{"role":"ROLE_USER","parts":[{"text":"first"}]}],
+           "artifacts":[
+             {"artifactId":"a1","parts":[{"data":{"id":"f1","name":"Bash","args":{"command":"ls"}},
+               "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]},
+             {"artifactId":"a2","parts":[{"data":{"id":"f1","name":"Bash","response":{"result":"fizzbuzz.py"}},
+               "metadata":{"kagent.dev/a2a/part-type":"function_response"}}]},
+             {"artifactId":"a3","parts":[{"text":"Found "}]},
+             {"artifactId":"a3","parts":[{"text":"it."}]}
+           ]}
+        ]"#).unwrap();
+        let entries = crate::history::entries_from_events(replay_tasks(tasks), 100);
+        use crate::session::Entry;
+        assert!(matches!(&entries[0], Entry::User(t) if t == "first"));
+        assert!(matches!(&entries[1], Entry::Tool { name, result: Some((false, r)), .. } if name == "Bash" && r == "fizzbuzz.py"));
+        assert!(matches!(&entries[2], Entry::Assistant(t) if t == "Found it."));
+        assert!(matches!(&entries[3], Entry::User(t) if t == "second"));
+        assert!(matches!(&entries[4], Entry::Notice(t) if t == "task failed"));
+        assert_eq!(entries.len(), 5);
+    }
+
+    /// Against a real kagent: `BOTABOT_LIVE_KAGENT=http://host:8083
+    /// BOTABOT_LIVE_AGENT=ns/name BOTABOT_LIVE_CONTEXT=<session id> cargo test -- --ignored live_history`
+    #[test]
+    #[ignore]
+    fn live_history() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let config = SessionConfig {
+            kagent_url: var("BOTABOT_LIVE_KAGENT"),
+            kagent_agent: var("BOTABOT_LIVE_AGENT"),
+            resume: Some(var("BOTABOT_LIVE_CONTEXT")),
+            ..Default::default()
+        };
+        let entries = crate::history::entries_from_events(load_history(&config).unwrap(), 400);
+        use crate::session::Entry;
+        for e in &entries {
+            let line = match e {
+                Entry::User(t) => format!("User: {t}"),
+                Entry::Assistant(t) => format!("Assistant: {t}"),
+                Entry::Tool { name, result, .. } => format!("Tool: {name} (result: {})", result.is_some()),
+                Entry::Notice(t) => format!("Notice: {t}"),
+                _ => "Other".into(),
+            };
+            println!("{}", line.replace('\n', " "));
+        }
+        assert!(!entries.is_empty());
     }
 
     #[test]
