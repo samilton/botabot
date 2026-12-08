@@ -293,7 +293,7 @@ resource "local_file" "lab_json" {
   })
 }
 
-# Consumed by Botabot (copy to ~/.config/botabot/auth.json; lab/up.sh does this).
+# Consumed by Botabot (copy to auth.json in Botabot's config folder; lab/up.sh does this).
 resource "local_file" "botabot_auth" {
   filename        = "${path.module}/../out/botabot-auth.json"
   file_permission = "0644"

@@ -13,6 +13,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features =
 ely-core = { version = "0.2", features = ["platform"] }
 ely-chat = "0.1"   # StreamingMarkdown for assistant replies
 ely-agent = "0.1"  # ToolCallCard for tool calls
+ely-editor = "0.1" # SettingsEditor for the Settings window
 anyhow = "1"
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }

@@ -667,6 +667,7 @@ dependencies = [
  "ely-agent",
  "ely-chat",
  "ely-core",
+ "ely-editor",
  "embed-resource",
  "env_logger",
  "gpui-pre",

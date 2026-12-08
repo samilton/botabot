@@ -34,7 +34,9 @@ Each session can run on one of three backends:
 * Blocking I/O lives on plain threads; events reach GPUI through `async-channel` and
   `cx.spawn`.
 * The fleet (configs plus resumable session ids or kagent contextIds) is saved to
-  `~/.config/botabot/fleet.json` (override with `BOTABOT_FLEET_FILE`). Restored sessions
+  `fleet.json` in Botabot's config folder (override with `BOTABOT_FLEET_FILE`). The folder is
+  `~/Library/Application Support/botabot/` on macOS, `~/.config/botabot/` on Linux and
+  `%APPDATA%\botabot\` on Windows. Restored sessions
   start stopped, and **Resume** continues the same conversation.
 * **Resuming Claude Code sessions:** Claude Code (both the CLI and the Agent SDK) saves each
   conversation as `~/.claude/projects/<cwd with non-alphanumerics → '-'>/<session-id>.jsonl`
@@ -84,7 +86,7 @@ Then create a session with backend *kagent*, URL `http://127.0.0.1:8083`, and ag
 
 For a gateway-protected setup with **Entra ID sign-in** (agentgateway in front of kagent on kind,
 Entra apps via OpenTofu), see [`lab/README.md`](lab/README.md). When
-`~/.config/botabot/auth.json` exists, the sidebar shows **Sign in with Entra ID**, and kagent
+`auth.json` exists in Botabot's config folder, the sidebar shows **Sign in with Entra ID**, and kagent
 requests carry a token for that agent's API scope. `BOTABOT_KAGENT_TOKEN` still overrides it.
 
 ### Environment overrides

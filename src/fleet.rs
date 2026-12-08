@@ -16,7 +16,7 @@ use ely_chat::{StepState, StreamingMarkdown};
 use ely_core::forms::{Input, InputEvent, TextInput};
 use crate::{auth, store, theme};
 
-actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit]);
+actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
 
 /// Key context around the session prompt, so Enter sends there instead of adding a line.
 const PROMPT_CONTEXT: &str = "BotabotPrompt";
@@ -38,8 +38,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", PrevSession, None),
         KeyBinding::new(secondary!("."), InterruptSession, None),
         KeyBinding::new(secondary!("q"), Quit, None),
+        KeyBinding::new(secondary!(","), OpenSettings, None),
+        KeyBinding::new(secondary!("/"), ShowShortcuts, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &OpenSettings, cx| crate::settings::open(cx));
 }
 
 struct NewSessionForm {
@@ -64,11 +67,12 @@ pub struct Fleet {
     /// Claude Code sessions previously run in the composer's working directory.
     past: Vec<PastSession>,
     past_loading: bool,
-    /// Entra sign-in state (only shown when ~/.config/botabot/auth.json exists).
+    /// Entra sign-in state (only shown when auth.json exists in the config folder).
     auth_configured: bool,
     account: Option<auth::Account>,
     signing_in: bool,
     auth_error: Option<String>,
+    shortcuts_open: bool,
     _past_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     _ticker: gpui::Task<()>,
@@ -154,6 +158,7 @@ impl Fleet {
             account: auth::account(),
             signing_in: false,
             auth_error: None,
+            shortcuts_open: false,
             _past_task: None,
             _subs: subs,
             _ticker: ticker,
@@ -227,6 +232,34 @@ impl Fleet {
         auth::sign_out();
         self.account = None;
         cx.notify();
+    }
+
+    fn render_shortcuts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let groups = crate::settings::SHORTCUTS.iter().map(|(group, keys)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_muted()).child(*group))
+                .children(keys.iter().map(|(keys, what)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_6()
+                        .py_0p5()
+                        .child(*what)
+                        .child(ely_core::typography::KbdCombo::new(keys))
+                }))
+        });
+        ely_core::overlays::Dialog::new("shortcuts", "Keyboard shortcuts", move |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.shortcuts_open = false;
+                cx.notify();
+            });
+        })
+        .child(div().min_w(px(360.)).flex().flex_col().gap_4().children(groups))
     }
 
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -440,6 +473,11 @@ impl Fleet {
         }
     }
 
+    fn on_shortcuts(&mut self, _: &ShowShortcuts, _: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts_open = !self.shortcuts_open;
+        cx.notify();
+    }
+
     fn on_interrupt(&mut self, _: &InterruptSession, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(s) = self.current().cloned() {
             s.update(cx, |s, cx| s.interrupt(cx));
@@ -560,6 +598,8 @@ impl Fleet {
                 };
                 div()
                     .id(("session", ix))
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .rounded_md()
@@ -579,6 +619,7 @@ impl Fleet {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .truncate()
                                     .text_sm()
                                     .font_weight(if s.unread && !selected { FontWeight::BOLD } else { FontWeight::MEDIUM })
@@ -586,6 +627,7 @@ impl Fleet {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_xs()
                                     .px_1()
                                     .rounded_sm()
@@ -600,8 +642,8 @@ impl Fleet {
                             .gap_2()
                             .text_xs()
                             .text_color(theme::text_faint())
-                            .child(div().text_color(status_color(s.status)).child(status_text))
-                            .child(div().flex_1().truncate().child(subtitle)),
+                            .child(div().flex_none().text_color(status_color(s.status)).child(status_text))
+                            .child(div().flex_1().min_w(px(0.)).truncate().child(subtitle)),
                     )
                     .into_any_element()
             })
@@ -610,6 +652,7 @@ impl Fleet {
         div()
             .w(px(280.))
             .flex_none()
+            .overflow_hidden()
             .h_full()
             .flex()
             .flex_col()
@@ -664,19 +707,18 @@ impl Fleet {
                     .gap_2()
                     .text_xs()
                     .text_color(theme::text_faint())
-                    .child("Ctrl/⌘-N new · Alt-↑/↓ switch · Ctrl/⌘-. interrupt")
-                    .child({
-                        let appearance = theme::appearance(cx);
-                        div()
-                            .id("appearance")
-                            .flex_none()
-                            .px_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hover_bg()).text_color(theme::text()))
-                            .child(format!("◐ {}", appearance.label()))
-                            .on_click(move |_, window, cx| theme::set_appearance(appearance.next(), window, cx))
-                    }),
+                    .child(
+                        button("shortcuts", "⌨ Shortcuts", Kind::Ghost).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.shortcuts_open = true;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        button("settings", "⚙ Settings", Kind::Ghost)
+                            .on_click(|_, _, cx| crate::settings::open(cx)),
+                    ),
             )
     }
 
@@ -1102,6 +1144,8 @@ impl Render for Fleet {
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_interrupt))
+            .on_action(cx.listener(Self::on_shortcuts))
+            .relative()
             .size_full()
             .flex()
             .bg(theme::bg())
@@ -1109,5 +1153,6 @@ impl Render for Fleet {
             .text_sm()
             .child(self.render_sidebar(cx))
             .child(main)
+            .when(self.shortcuts_open, |d| d.child(self.render_shortcuts(cx)))
     }
 }

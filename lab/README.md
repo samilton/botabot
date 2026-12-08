@@ -31,7 +31,7 @@ nix develop .#lab
 az login --tenant <tenant-id-or-domain> --allow-no-subscriptions
 
 cd lab/tofu && tofu init && tofu apply && cd -   # Entra apps, group, test user → lab/out/
-lab/up.sh                                        # kind, agentgateway, kagent, policy, ~/.config/botabot/auth.json
+lab/up.sh                                        # kind, agentgateway, kagent, policy, Botabot auth.json
 lab/forward.sh                                   # (separate terminal) gateway on http://127.0.0.1:8080
 lab/smoke.sh                                     # no token → 401, your token → 200
 ```

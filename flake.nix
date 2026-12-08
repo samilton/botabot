@@ -165,7 +165,7 @@
         let inherit (pkgs) lib stdenv; in
         {
           default = pkgs.mkShell {
-            packages = with pkgs; [ (rustToolchain pkgs) pkg-config cmake nodejs_22 cargo-watch ]
+            packages = with pkgs; [ (rustToolchain pkgs) pkg-config cmake nodejs_22 cargo-watch azure-cli jq ]
               ++ lib.optionals stdenv.hostPlatform.isLinux (linuxRuntimeLibs pkgs)
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_15 rustPlatform.bindgenHook ];
             LD_LIBRARY_PATH = lib.optionalString stdenv.hostPlatform.isLinux

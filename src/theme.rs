@@ -28,15 +28,6 @@ impl Appearance {
             Appearance::Dark => "Dark",
         }
     }
-
-    /// System → Light → Dark → System.
-    pub fn next(self) -> Self {
-        match self {
-            Appearance::System => Appearance::Light,
-            Appearance::Light => Appearance::Dark,
-            Appearance::Dark => Appearance::System,
-        }
-    }
 }
 
 struct AppearanceSetting(Appearance);

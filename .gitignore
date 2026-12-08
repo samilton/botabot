@@ -5,3 +5,4 @@
 /lab/tofu/.terraform
 /lab/tofu/*.tfstate*
 /dist
+/.direnv
