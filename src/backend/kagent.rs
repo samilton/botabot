@@ -1,11 +1,17 @@
 //! kagent backend: drive an agent hosted by kagent (https://kagent.dev) via A2A.
 //!
-//! kagent exposes every Agent resource at
-//! `{controller}/api/a2a/{namespace}/{agent}/` (controller port 8083; use
-//! `kubectl -n kagent port-forward svc/kagent-controller 8083` locally).
-//! We speak A2A JSON-RPC: `message/stream` (SSE) for each prompt, keeping the
-//! `contextId` so multi-turn conversations stay in one kagent session, and
-//! `tasks/cancel` for interrupts.
+//! Two protocol generations, told apart by where the agent card lives:
+//!
+//! * **kagent 1.x (A2A 1.0):** `{controller}/agents/{namespace}/{agent}`, every request
+//!   carrying `A2A-Version: 1.0`; `SendStreamingMessage` per prompt and `CancelTask` for
+//!   interrupts. Replies stream as one `artifactUpdate` per text chunk.
+//! * **kagent 0.x (A2A 0.3):** `{controller}/api/a2a/{namespace}/{agent}/`; `message/stream`
+//!   and `tasks/cancel`.
+//!
+//! The controller listens on 8083 (`kubectl -n kagent port-forward svc/kagent-controller 8083`
+//! locally). Either way we keep the `contextId`, so a conversation stays in one kagent session.
+//! 1.0 replies are rewritten into the 0.3 shapes (`kind`, lower-case roles and states) so one
+//! translator serves both.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -16,30 +22,102 @@ use serde_json::{Value, json};
 
 use super::{SessionCommand, SessionConfig, SessionEvent, SessionHandle};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Proto {
+    /// kagent 0.x, A2A 0.3.
+    V0,
+    /// kagent 1.x, A2A 1.0.
+    V1,
+}
+
 #[derive(Default)]
 struct Shared {
     context_id: Option<String>,
     task_id: Option<String>,
+    /// Learned from the agent card on first contact.
+    proto: Option<Proto>,
+}
+
+/// Where an agent lives: controller base URL, namespace and name.
+#[derive(Clone)]
+struct Target {
+    base: String,
+    ns: String,
+    name: String,
+}
+
+impl Target {
+    fn endpoint(&self, proto: Proto) -> String {
+        let Target { base, ns, name } = self;
+        match proto {
+            Proto::V0 => format!("{base}/api/a2a/{ns}/{name}/"),
+            Proto::V1 => format!("{base}/agents/{ns}/{name}"),
+        }
+    }
+
+    fn card_url(&self, proto: Proto) -> String {
+        match proto {
+            Proto::V0 => format!("{}.well-known/agent.json", self.endpoint(proto)),
+            Proto::V1 => format!("{}/.well-known/agent-card.json", self.endpoint(proto)),
+        }
+    }
+}
+
+/// Finds which protocol the agent speaks by fetching its card (1.0's path first).
+fn detect(target: &Target, token: Option<&str>) -> anyhow::Result<(Proto, Value)> {
+    let v1 = target.card_url(Proto::V1);
+    let e1 = match get_json(&v1, token, Proto::V1) {
+        Ok(card) => return Ok((Proto::V1, card)),
+        Err(e) => e,
+    };
+    let v0 = target.card_url(Proto::V0);
+    match get_json(&v0, token, Proto::V0) {
+        Ok(card) => Ok((Proto::V0, card)),
+        Err(e0) => {
+            let missing = |e: &anyhow::Error| format!("{e:#}").starts_with("HTTP 404");
+            if missing(&e1) && missing(&e0) {
+                Err(anyhow!(
+                    "kagent at {} has no agent {}/{} (check the name with `kubectl get agents -A`)",
+                    target.base, target.ns, target.name
+                ))
+            } else {
+                Err(anyhow!("no agent card at {v1} ({e1:#}) or {v0} ({e0:#})"))
+            }
+        }
+    }
+}
+
+/// The agent's protocol, detecting it on first use.
+fn proto(shared: &Mutex<Shared>, target: &Target, token: Option<&str>) -> anyhow::Result<Proto> {
+    if let Some(p) = shared.lock().unwrap().proto {
+        return Ok(p);
+    }
+    let (p, _) = detect(target, token)?;
+    shared.lock().unwrap().proto = Some(p);
+    Ok(p)
 }
 
 pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
-    let endpoint = endpoint(config)?;
+    let target = target(config)?;
     let agent_ref = config.kagent_agent.trim().to_owned();
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<SessionCommand>();
     let (ev_tx, ev_rx) = async_channel::unbounded::<SessionEvent>();
     let shared = Arc::new(Mutex::new(Shared {
         context_id: config.resume.clone().filter(|s| !s.is_empty()),
         task_id: None,
+        proto: None,
     }));
 
     // Fetch the agent card up front so a bad URL fails visibly and early.
     {
         let ev_tx = ev_tx.clone();
-        let card_url = format!("{endpoint}.well-known/agent.json");
         let ctx = shared.lock().unwrap().context_id.clone();
         let agent_ref = agent_ref.clone();
-        std::thread::spawn(move || match bearer(&agent_ref).and_then(|t| get_json(&card_url, t.as_deref())) {
-            Ok(card) => {
+        let target = target.clone();
+        let shared = shared.clone();
+        std::thread::spawn(move || match bearer(&agent_ref).and_then(|t| detect(&target, t.as_deref())) {
+            Ok((proto, card)) => {
+                shared.lock().unwrap().proto = Some(proto);
                 let name = card.get("name").and_then(Value::as_str).unwrap_or("agent");
                 let _ = ev_tx.send_blocking(SessionEvent::Started {
                     session_id: ctx,
@@ -56,9 +134,7 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
                 }
             }
             Err(e) => {
-                let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!(
-                    "could not load agent card from {card_url}: {e:#}"
-                )));
+                let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("could not load the agent card: {e:#}")));
             }
         });
     }
@@ -67,14 +143,16 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
         while let Ok(command) = cmd_rx.recv_blocking() {
             match command {
                 SessionCommand::Prompt(text) => {
-                    let endpoint = endpoint.clone();
+                    let target = target.clone();
                     let ev_tx = ev_tx.clone();
                     let shared = shared.clone();
                     let agent_ref = agent_ref.clone();
                     std::thread::spawn(move || {
                         let started = std::time::Instant::now();
-                        let result = bearer(&agent_ref)
-                            .and_then(|t| stream_message(&endpoint, &text, &shared, &ev_tx, t.as_deref()));
+                        let result = bearer(&agent_ref).and_then(|t| {
+                            let proto = proto(&shared, &target, t.as_deref())?;
+                            stream_message(&target, proto, &text, &shared, &ev_tx, t.as_deref())
+                        });
                         if let Err(e) = &result {
                             let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("{e:#}")));
                         }
@@ -89,8 +167,13 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
                 SessionCommand::Interrupt => {
                     let task = shared.lock().unwrap().task_id.clone();
                     if let Some(task_id) = task {
-                        let body = rpc("tasks/cancel", json!({"id": task_id}));
-                        if let Err(e) = bearer(&agent_ref).and_then(|t| post(&endpoint, &body, false, t.as_deref())) {
+                        let cancel = |t: Option<&str>| -> anyhow::Result<()> {
+                            let proto = proto(&shared, &target, t)?;
+                            let method = if proto == Proto::V1 { "CancelTask" } else { "tasks/cancel" };
+                            post(&target.endpoint(proto), &rpc(method, json!({"id": task_id})), false, t, proto)?;
+                            Ok(())
+                        };
+                        if let Err(e) = bearer(&agent_ref).and_then(|t| cancel(t.as_deref())) {
                             let _ = ev_tx.send_blocking(SessionEvent::Stderr(format!("cancel failed: {e:#}")));
                         }
                     }
@@ -111,7 +194,56 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
     })
 }
 
-fn endpoint(config: &SessionConfig) -> anyhow::Result<String> {
+/// The agents a kagent 1.x controller offers, as `namespace/name`, from its MCP endpoint's
+/// `list_agents` tool (the controller's only JSON listing; the rest is gRPC).
+pub fn list_agents(kagent_url: &str) -> anyhow::Result<Vec<String>> {
+    let base = kagent_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() { "http://127.0.0.1:8083" } else { base };
+    let url = format!("{base}/mcp");
+    let token = bearer("")?;
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_agents", "arguments": {}}});
+    let resp = with_auth(agent().post(&url), token.as_deref())
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .send_json(&body)
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
+    }
+    let text = resp.into_body().read_to_string()?;
+    parse_agent_list(&text)
+}
+
+/// Reads a `list_agents` reply, sent either as plain JSON or as one SSE `data:` event.
+fn parse_agent_list(text: &str) -> anyhow::Result<Vec<String>> {
+    let json = text
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .map(str::trim)
+        .unwrap_or(text.trim());
+    let reply: Value = serde_json::from_str(json).context("kagent's list_agents reply isn't JSON")?;
+    if let Some(err) = reply.get("error") {
+        return Err(anyhow!("list_agents failed: {err}"));
+    }
+    let result = reply.get("result").ok_or_else(|| anyhow!("list_agents returned no result"))?;
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = result.pointer("/content/0/text").and_then(Value::as_str).unwrap_or("unknown error");
+        return Err(anyhow!("list_agents failed: {msg}"));
+    }
+    let mut agents: Vec<String> = result
+        .pointer("/structuredContent/agents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some(format!("{}/{}", a.get("namespace")?.as_str()?, a.get("name")?.as_str()?)))
+        .collect();
+    agents.sort();
+    Ok(agents)
+}
+
+fn target(config: &SessionConfig) -> anyhow::Result<Target> {
     let base = config.kagent_url.trim().trim_end_matches('/');
     let base = if base.is_empty() { "http://127.0.0.1:8083" } else { base };
     let agent = config.kagent_agent.trim().trim_matches('/');
@@ -120,7 +252,7 @@ fn endpoint(config: &SessionConfig) -> anyhow::Result<String> {
         None if !agent.is_empty() => ("kagent", agent),
         None => return Err(anyhow!("set the kagent agent as namespace/name, e.g. kagent/k8s-agent")),
     };
-    Ok(format!("{base}/api/a2a/{ns}/{name}/"))
+    Ok(Target { base: base.to_owned(), ns: ns.to_owned(), name: name.to_owned() })
 }
 
 fn rpc(method: &str, params: Value) -> Value {
@@ -162,8 +294,16 @@ fn explain_status(status: ureq::http::StatusCode, body: &str) -> anyhow::Error {
     }
 }
 
-fn get_json(url: &str, token: Option<&str>) -> anyhow::Result<Value> {
-    let mut resp = with_auth(agent().get(url), token).call()?;
+/// Every A2A 1.0 request names the protocol version; without it kagent 1.x answers as 0.3.
+fn versioned<B>(req: ureq::RequestBuilder<B>, proto: Proto) -> ureq::RequestBuilder<B> {
+    match proto {
+        Proto::V1 => req.header("A2A-Version", "1.0"),
+        Proto::V0 => req,
+    }
+}
+
+fn get_json(url: &str, token: Option<&str>, proto: Proto) -> anyhow::Result<Value> {
+    let mut resp = versioned(with_auth(agent().get(url), token), proto).call()?;
     if !resp.status().is_success() {
         let status = resp.status();
         return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
@@ -171,9 +311,15 @@ fn get_json(url: &str, token: Option<&str>) -> anyhow::Result<Value> {
     Ok(resp.body_mut().read_json()?)
 }
 
-fn post(url: &str, body: &Value, stream: bool, token: Option<&str>) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
+fn post(
+    url: &str,
+    body: &Value,
+    stream: bool,
+    token: Option<&str>,
+    proto: Proto,
+) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
     let accept = if stream { "text/event-stream" } else { "application/json" };
-    let resp = with_auth(agent().post(url), token)
+    let resp = versioned(with_auth(agent().post(url), token), proto)
         .header("Accept", accept)
         .send_json(body)
         .with_context(|| format!("POST {url}"))?;
@@ -186,23 +332,29 @@ fn post(url: &str, body: &Value, stream: bool, token: Option<&str>) -> anyhow::R
 }
 
 fn stream_message(
-    endpoint: &str,
+    target: &Target,
+    proto: Proto,
     text: &str,
     shared: &Arc<Mutex<Shared>>,
     ev_tx: &async_channel::Sender<SessionEvent>,
     token: Option<&str>,
 ) -> anyhow::Result<()> {
-    let mut message = json!({
-        "kind": "message",
-        "role": "user",
-        "messageId": uuid::Uuid::new_v4().to_string(),
-        "parts": [{"kind": "text", "text": text}],
-    });
+    let id = uuid::Uuid::new_v4().to_string();
+    let (mut message, method) = match proto {
+        Proto::V0 => (
+            json!({"kind": "message", "role": "user", "messageId": id, "parts": [{"kind": "text", "text": text}]}),
+            "message/stream",
+        ),
+        Proto::V1 => (
+            json!({"role": "ROLE_USER", "messageId": id, "parts": [{"text": text}]}),
+            "SendStreamingMessage",
+        ),
+    };
     if let Some(ctx) = shared.lock().unwrap().context_id.clone() {
         message["contextId"] = json!(ctx);
     }
-    let body = rpc("message/stream", json!({"message": message}));
-    let resp = post(endpoint, &body, true, token)?;
+    let body = rpc(method, json!({"message": message}));
+    let resp = post(&target.endpoint(proto), &body, true, token, proto)?;
     let is_sse = resp
         .headers()
         .get("content-type")
@@ -215,7 +367,11 @@ fn stream_message(
             return Err(anyhow!("A2A error: {err}"));
         }
         if let Some(result) = envelope.get("result") {
-            for ev in translate(result, shared, &mut seen) {
+            let result = match proto {
+                Proto::V1 => from_v1(result),
+                Proto::V0 => result.clone(),
+            };
+            for ev in translate(&result, shared, &mut seen, proto == Proto::V1) {
                 let _ = ev_tx.send_blocking(ev);
             }
         }
@@ -242,8 +398,71 @@ fn stream_message(
     Ok(())
 }
 
+/// Rewrites an A2A 1.0 `StreamResponse` (or `SendMessage` result) into the 0.3 shape:
+/// `{task|message|statusUpdate|artifactUpdate}` becomes the inner object with a `kind`,
+/// `ROLE_AGENT` becomes `agent`, `TASK_STATE_INPUT_REQUIRED` becomes `input-required`, and
+/// each part gains the `kind` (`text`, `data`, `file`) that 1.0 leaves implicit.
+fn from_v1(result: &Value) -> Value {
+    let (kind, inner) = [("task", "task"), ("message", "message"), ("statusUpdate", "status-update"), ("artifactUpdate", "artifact-update")]
+        .into_iter()
+        .find_map(|(key, kind)| result.get(key).map(|v| (kind, v.clone())))
+        .unwrap_or(("", result.clone()));
+    let mut out = inner;
+    fix_v1(&mut out);
+    if !kind.is_empty() {
+        out["kind"] = json!(kind);
+    }
+    out
+}
+
+fn fix_v1(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::String(role)) = map.get_mut("role")
+                && let Some(r) = role.strip_prefix("ROLE_")
+            {
+                *role = r.to_lowercase();
+            }
+            if let Some(Value::String(state)) = map.get_mut("state")
+                && let Some(st) = state.strip_prefix("TASK_STATE_")
+            {
+                *state = st.to_lowercase().replace('_', "-");
+            }
+            if let Some(Value::Array(parts)) = map.get_mut("parts") {
+                for part in parts.iter_mut() {
+                    if let Value::Object(p) = part
+                        && !p.contains_key("kind")
+                    {
+                        let kind = if p.contains_key("text") {
+                            "text"
+                        } else if p.contains_key("data") {
+                            "data"
+                        } else {
+                            "file"
+                        };
+                        p.insert("kind".into(), json!(kind));
+                    }
+                }
+            }
+            for value in map.values_mut() {
+                fix_v1(value);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(fix_v1),
+        _ => {}
+    }
+}
+
 /// Translate one A2A result object (Task, Message, status or artifact update).
-fn translate(result: &Value, shared: &Arc<Mutex<Shared>>, seen: &mut HashSet<String>) -> Vec<SessionEvent> {
+///
+/// With `chunked` (A2A 1.0), artifact updates are pieces of the reply: their text is appended
+/// as it arrives, and a final Task repeating an artifact already streamed is skipped.
+fn translate(
+    result: &Value,
+    shared: &Arc<Mutex<Shared>>,
+    seen: &mut HashSet<String>,
+    chunked: bool,
+) -> Vec<SessionEvent> {
     let mut out = Vec::new();
     if let Some(ctx) = result.get("contextId").and_then(Value::as_str) {
         let mut s = shared.lock().unwrap();
@@ -260,7 +479,13 @@ fn translate(result: &Value, shared: &Arc<Mutex<Shared>>, seen: &mut HashSet<Str
             }
             push_status(result.get("status"), &mut out, seen);
             for artifact in result.get("artifacts").and_then(Value::as_array).into_iter().flatten() {
-                push_parts(artifact.get("parts"), &mut out, seen);
+                let streamed = artifact
+                    .get("artifactId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| seen.contains(&format!("artifact:{id}")));
+                if !streamed {
+                    push_parts(artifact.get("parts"), &mut out, seen);
+                }
             }
         }
         "status-update" => {
@@ -268,6 +493,19 @@ fn translate(result: &Value, shared: &Arc<Mutex<Shared>>, seen: &mut HashSet<Str
                 shared.lock().unwrap().task_id = Some(id.to_owned());
             }
             push_status(result.get("status"), &mut out, seen);
+        }
+        "artifact-update" if chunked => {
+            if let Some(id) = result.pointer("/artifact/artifactId").and_then(Value::as_str) {
+                seen.insert(format!("artifact:{id}"));
+            }
+            for part in result.pointer("/artifact/parts").and_then(Value::as_array).into_iter().flatten() {
+                let thought = part.pointer("/metadata/kagent.dev~1a2a~1thought").and_then(Value::as_bool) == Some(true);
+                match part.get("text").and_then(Value::as_str) {
+                    Some(t) if !thought && !t.is_empty() => out.push(SessionEvent::AssistantChunk(t.to_owned())),
+                    Some(_) => {}
+                    None => push_parts(Some(&json!([part])), &mut out, seen),
+                }
+            }
         }
         "artifact-update" => push_parts(result.pointer("/artifact/parts"), &mut out, seen),
         "message" => {
@@ -347,10 +585,54 @@ mod tests {
     #[test]
     fn endpoint_shapes() {
         let mut c = SessionConfig { kagent_agent: "kagent/k8s-agent".into(), ..Default::default() };
-        assert_eq!(endpoint(&c).unwrap(), "http://127.0.0.1:8083/api/a2a/kagent/k8s-agent/");
+        let t = target(&c).unwrap();
+        assert_eq!(t.endpoint(Proto::V0), "http://127.0.0.1:8083/api/a2a/kagent/k8s-agent/");
+        assert_eq!(t.card_url(Proto::V0), "http://127.0.0.1:8083/api/a2a/kagent/k8s-agent/.well-known/agent.json");
+        assert_eq!(t.endpoint(Proto::V1), "http://127.0.0.1:8083/agents/kagent/k8s-agent");
+        assert_eq!(t.card_url(Proto::V1), "http://127.0.0.1:8083/agents/kagent/k8s-agent/.well-known/agent-card.json");
         c.kagent_url = "https://kagent.example.com/".into();
         c.kagent_agent = "helm-agent".into();
-        assert_eq!(endpoint(&c).unwrap(), "https://kagent.example.com/api/a2a/kagent/helm-agent/");
+        assert_eq!(target(&c).unwrap().endpoint(Proto::V0), "https://kagent.example.com/api/a2a/kagent/helm-agent/");
+    }
+
+    #[test]
+    fn parses_agent_list() {
+        // As kagent 1.0.1 sends it: one SSE event.
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"structuredContent\":{\"agents\":[{\"name\":\"k8s-helper\",\"namespace\":\"kagent\"},{\"name\":\"a\",\"namespace\":\"team\"}]}}}\n\n";
+        assert_eq!(parse_agent_list(sse).unwrap(), ["kagent/k8s-helper", "team/a"]);
+        let err = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"denied"}]}}"#;
+        assert!(format!("{:#}", parse_agent_list(err).unwrap_err()).contains("denied"));
+    }
+
+    /// The shapes kagent 1.0.1 sends: status updates, then one artifact update per text chunk,
+    /// all sharing an artifactId; a final Task may repeat the artifact.
+    #[test]
+    fn translates_a2a_v1_stream() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut seen = HashSet::new();
+        let run = |raw: &str, seen: &mut HashSet<String>| translate(&from_v1(&serde_json::from_str(raw).unwrap()), &shared, seen, true);
+
+        let evs = run(r#"{"statusUpdate":{"taskId":"t1","contextId":"c1","status":{"state":"TASK_STATE_WORKING",
+            "message":{"role":"ROLE_AGENT","parts":[{"data":{"id":"f1","name":"k8s_get_resources","args":{"resource_type":"namespace"}},
+              "metadata":{"kagent.dev/a2a/part-type":"function_call"}}]}}}}"#, &mut seen);
+        assert!(matches!(evs[0], SessionEvent::SessionId(ref c) if c == "c1"));
+        assert!(matches!(evs[1], SessionEvent::ToolUse { ref name, .. } if name == "k8s_get_resources"));
+        assert_eq!(shared.lock().unwrap().task_id.as_deref(), Some("t1"));
+
+        let evs = run(r#"{"artifactUpdate":{"taskId":"t1","contextId":"c1","append":true,
+            "artifact":{"artifactId":"a1","parts":[{"text":"Nine "}]}}}"#, &mut seen);
+        assert!(matches!(evs.as_slice(), [SessionEvent::AssistantChunk(t)] if t == "Nine "));
+        // The same chunk text twice is still two chunks.
+        let evs = run(r#"{"artifactUpdate":{"taskId":"t1","contextId":"c1","append":true,
+            "artifact":{"artifactId":"a1","parts":[{"text":"Nine "}]}}}"#, &mut seen);
+        assert_eq!(evs.len(), 1);
+
+        let evs = run(r#"{"task":{"id":"t1","contextId":"c1","status":{"state":"TASK_STATE_COMPLETED"},
+            "artifacts":[{"artifactId":"a1","parts":[{"text":"Nine Nine "}]}]}}"#, &mut seen);
+        assert!(evs.is_empty(), "the streamed artifact isn't repeated");
+
+        let evs = run(r#"{"statusUpdate":{"taskId":"t1","contextId":"c1","status":{"state":"TASK_STATE_INPUT_REQUIRED"}}}"#, &mut seen);
+        assert!(matches!(evs.as_slice(), [SessionEvent::Notice(n)] if n == "task input-required"));
     }
 
     #[test]
@@ -361,13 +643,13 @@ mod tests {
             "status":{"state":"working","message":{"role":"agent","parts":[
               {"kind":"data","data":{"id":"f1","name":"k8s_get_resources","args":{"kind":"pod"}}},
               {"kind":"text","text":"Looking at pods"}]}}}"#).unwrap();
-        let evs = translate(&status, &shared, &mut seen);
+        let evs = translate(&status, &shared, &mut seen, false);
         assert!(matches!(evs[0], SessionEvent::SessionId(_)));
         assert!(matches!(evs[1], SessionEvent::ToolUse { .. }));
         assert!(matches!(evs[2], SessionEvent::AssistantText(_)));
         let artifact: Value = serde_json::from_str(r#"{"kind":"artifact-update","taskId":"t1","contextId":"c1",
             "artifact":{"parts":[{"kind":"text","text":"Looking at pods"}]}}"#).unwrap();
-        assert!(translate(&artifact, &shared, &mut seen).is_empty());
+        assert!(translate(&artifact, &shared, &mut seen, false).is_empty());
         assert_eq!(shared.lock().unwrap().task_id.as_deref(), Some("t1"));
     }
 }

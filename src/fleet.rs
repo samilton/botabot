@@ -55,6 +55,17 @@ struct NewSessionForm {
     backend: BackendKind,
     mode: PermissionMode,
     error: Option<String>,
+    /// The agents the kagent controller offers, as `namespace/name`.
+    agents: AgentList,
+    /// Agents picked in the list; Start opens one session for each.
+    picked: Vec<String>,
+}
+
+enum AgentList {
+    Loading,
+    Loaded(Vec<String>),
+    /// Couldn't list them: the free-text field takes over.
+    Failed(String),
 }
 
 pub struct Fleet {
@@ -74,6 +85,7 @@ pub struct Fleet {
     auth_error: Option<String>,
     shortcuts_open: bool,
     _past_task: Option<Task<()>>,
+    _agents_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     _ticker: gpui::Task<()>,
 }
@@ -99,7 +111,7 @@ impl Fleet {
             cwd: mk("~/Projects/my-repo", window, cx),
             model: mk("default (e.g. opus, sonnet, haiku)", window, cx),
             kagent_url: mk("http://127.0.0.1:8083", window, cx),
-            kagent_agent: mk("kagent/k8s-agent", window, cx),
+            kagent_agent: mk("namespace/name (kubectl get agents -A)", window, cx),
             first_prompt: cx.new(|cx| {
                 TextInput::new(window, cx)
                     .multi_line(3, 10)
@@ -108,6 +120,8 @@ impl Fleet {
             backend: BackendKind::ClaudeCli,
             mode: PermissionMode::Default,
             error: None,
+            agents: AgentList::Loading,
+            picked: Vec::new(),
         };
         if let Ok(cwd) = std::env::current_dir() {
             form.cwd.update(cx, |i, cx| i.set_text(cwd.display().to_string(), cx));
@@ -126,6 +140,11 @@ impl Fleet {
             }));
         }
 
+        subs.push(cx.subscribe(&form.kagent_url, |this, _, e: &InputEvent, cx| {
+            if *e == InputEvent::Changed {
+                this.refresh_agents(cx)
+            }
+        }));
         subs.push(cx.subscribe(&form.cwd, |this, _, e: &InputEvent, cx| {
             if *e == InputEvent::Changed {
                 this.refresh_past(cx)
@@ -160,10 +179,17 @@ impl Fleet {
             auth_error: None,
             shortcuts_open: false,
             _past_task: None,
+            _agents_task: None,
             _subs: subs,
             _ticker: ticker,
         };
-        for config in store::load() {
+        let saved = store::load();
+        // Start the form on the kagent controller used last, so it needn't be retyped.
+        if let Some(url) = saved.iter().rev().map(|c| c.kagent_url.trim()).find(|u| !u.is_empty()) {
+            let url = url.to_owned();
+            fleet.form.kagent_url.update(cx, |i, cx| i.set_text(url, cx));
+        }
+        for config in saved {
             fleet.add_session(config, cx);
         }
         fleet.refresh_past(cx);
@@ -194,6 +220,34 @@ impl Fleet {
             let _ = this.update(cx, |this, cx| {
                 this.past = past;
                 this.past_loading = false;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Asks the kagent controller which agents it has (after a pause, so typing a URL
+    /// doesn't fire a request per key).
+    fn refresh_agents(&mut self, cx: &mut Context<Self>) {
+        let url = self.form.kagent_url.read(cx).text().trim().to_owned();
+        self.form.agents = AgentList::Loading;
+        self._agents_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::backend::kagent::list_agents(&url) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.form.agents = match result {
+                    Ok(agents) => {
+                        this.form.picked.retain(|p| agents.contains(p));
+                        if agents.len() == 1 && this.form.picked.is_empty() {
+                            this.form.picked = agents.clone();
+                        }
+                        AgentList::Loaded(agents)
+                    }
+                    Err(e) => AgentList::Failed(format!("{e:#}")),
+                };
                 cx.notify();
             });
         }));
@@ -390,6 +444,9 @@ impl Fleet {
     fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
         self.form.error = None;
+        if self.form.backend == BackendKind::Kagent {
+            self.refresh_agents(cx);
+        }
         window.focus(&self.form.name.focus_handle(cx), cx);
         cx.notify();
     }
@@ -401,29 +458,52 @@ impl Fleet {
         if name.is_empty() {
             name = format!("session-{}", self.sessions.len() + 1);
         }
-        let config = SessionConfig {
-            name,
+        let base = SessionConfig {
+            name: name.clone(),
             backend: f.backend,
             cwd: text(&f.cwd, cx),
             model: text(&f.model, cx),
             permission_mode: f.mode,
             resume: None,
             kagent_url: text(&f.kagent_url, cx),
-            kagent_agent: text(&f.kagent_agent, cx),
+            kagent_agent: String::new(),
         };
-        if config.backend == BackendKind::Kagent && config.kagent_agent.is_empty() {
-            self.form.error = Some("Pick a kagent agent as namespace/name".into());
-            cx.notify();
-            return;
+        let mut configs = Vec::new();
+        if base.backend == BackendKind::Kagent {
+            // Picked agents when the list loaded; otherwise whatever was typed.
+            let agents = match &f.agents {
+                AgentList::Loaded(_) => f.picked.clone(),
+                _ => Some(text(&f.kagent_agent, cx)).filter(|a| !a.is_empty()).into_iter().collect(),
+            };
+            if agents.is_empty() {
+                self.form.error = Some("Pick at least one agent".into());
+                cx.notify();
+                return;
+            }
+            let named = !text(&f.name, cx).is_empty();
+            let several = agents.len() > 1;
+            for agent in agents {
+                let short = agent.rsplit('/').next().unwrap_or(&agent).to_owned();
+                let name = match (named, several) {
+                    (true, false) => name.clone(),
+                    (true, true) => format!("{name}-{short}"),
+                    (false, _) => short,
+                };
+                configs.push(SessionConfig { name, kagent_agent: agent, ..base.clone() });
+            }
+        } else {
+            configs.push(base);
         }
         let first = text(&f.first_prompt, cx);
-        let session = self.add_session(config, cx);
-        session.update(cx, |s, cx| {
-            s.start(cx);
-            if !first.is_empty() {
-                s.send_prompt(first, cx);
-            }
-        });
+        for config in configs {
+            let session = self.add_session(config, cx);
+            session.update(cx, |s, cx| {
+                s.start(cx);
+                if !first.is_empty() {
+                    s.send_prompt(first.clone(), cx);
+                }
+            });
+        }
         for input in [&self.form.name, &self.form.first_prompt] {
             input.update(cx, |i, cx| i.set_text("", cx));
         }
@@ -517,7 +597,7 @@ pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, k
         .child(label.into())
 }
 
-fn chip(id: impl Into<ElementId>, label: &'static str, active: bool) -> Stateful<gpui::Div> {
+fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<gpui::Div> {
     div()
         .id(id.into())
         .px_3()
@@ -530,7 +610,7 @@ fn chip(id: impl Into<ElementId>, label: &'static str, active: bool) -> Stateful
         .bg(if active { theme::with_alpha(theme::accent(), 0.15) } else { theme::panel_bg().into() })
         .text_color(if active { theme::accent() } else { theme::text_muted() })
         .hover(|s| s.bg(theme::hover_bg()))
-        .child(label)
+        .child(label.into())
 }
 
 fn status_color(status: Status) -> Rgba {
@@ -728,6 +808,9 @@ impl Fleet {
             chip(("backend", i), b.label(), f.backend == b)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.form.backend = b;
+                    if b == BackendKind::Kagent {
+                        this.refresh_agents(cx);
+                    }
                     window.focus(&this.form.name.focus_handle(cx), cx);
                     cx.notify();
                 }))
@@ -808,7 +891,7 @@ impl Fleet {
                     })
                     .when(is_kagent, |d| {
                         d.child(field("kagent controller URL", &f.kagent_url))
-                            .child(field("Agent (namespace/name)", &f.kagent_agent))
+                            .child(self.render_agent_picker(cx))
                     })
                     .child(field("First prompt", &f.first_prompt))
                     .when(!is_kagent, |d| d.child(self.render_past(cx)))
@@ -832,6 +915,49 @@ impl Fleet {
                             ),
                     ),
             )
+    }
+
+    fn render_agent_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &self.form;
+        let label = |t: String| div().text_xs().text_color(theme::text_muted()).child(t);
+        let note = |t: String| div().text_xs().text_color(theme::text_faint()).child(t);
+        let col = div().flex().flex_col().gap_1();
+        match &f.agents {
+            AgentList::Loading => col.child(label("Agents".into())).child(note("Asking kagent for its agents…".into())),
+            AgentList::Failed(e) => col
+                .child(field("Agent (namespace/name)", &f.kagent_agent))
+                .child(note(format!("Couldn't list agents: {e}"))),
+            AgentList::Loaded(agents) if agents.is_empty() => {
+                col.child(label("Agents".into())).child(note("This kagent has no agents yet.".into()))
+            }
+            AgentList::Loaded(agents) => {
+                let chips = agents.iter().enumerate().map(|(i, agent)| {
+                    let on = f.picked.contains(agent);
+                    let agent = agent.clone();
+                    chip(("agent", i), SharedString::from(agent.clone()), on).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            let picked = &mut this.form.picked;
+                            match picked.iter().position(|p| *p == agent) {
+                                Some(ix) => {
+                                    picked.remove(ix);
+                                }
+                                None => picked.push(agent.clone()),
+                            }
+                            this.form.error = None;
+                            cx.notify();
+                        },
+                    ))
+                });
+                let n = f.picked.len();
+                col.child(label("Agents".into()))
+                    .child(div().flex().flex_wrap().gap_2().children(chips))
+                    .child(note(match n {
+                        0 => "Pick one or more; each gets its own session.".into(),
+                        1 => "1 agent picked.".into(),
+                        n => format!("{n} agents picked: Start opens a session for each."),
+                    }))
+            }
+        }
     }
 
     fn render_past(&self, cx: &mut Context<Self>) -> impl IntoElement {
