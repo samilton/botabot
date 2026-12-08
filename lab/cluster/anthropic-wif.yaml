@@ -52,10 +52,10 @@ metadata:
   namespace: agentgateway-system
 data:
   # From the Claude Console (Settings -> Workload identity). None of these are secrets.
-  ANTHROPIC_ORGANIZATION_ID: "REPLACE_ME"
-  ANTHROPIC_FEDERATION_RULE_ID: "REPLACE_ME"   # fdrl_...
-  ANTHROPIC_SERVICE_ACCOUNT_ID: ""             # optional
-  ANTHROPIC_WORKSPACE_ID: ""                   # needed if the rule covers several workspaces
+  ANTHROPIC_ORGANIZATION_ID: "<organization-id>"
+  ANTHROPIC_FEDERATION_RULE_ID: "<federation-rule-id>"
+  ANTHROPIC_SERVICE_ACCOUNT_ID: "<service-account-id>"
+  ANTHROPIC_WORKSPACE_ID: "<workspace-id>"
 ---
 apiVersion: apps/v1
 kind: Deployment

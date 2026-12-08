@@ -29,6 +29,12 @@ spec:
       # sk-ant-oat01-... tokens are sent as `Authorization: Bearer`, which is what WIF tokens need.
       secretRef:
         name: anthropic-wif-token
+    ai:
+      # Pass Anthropic's own API through in its native format (the default would answer every
+      # path in OpenAI's chat-completions format, which kagent's Anthropic client can't read).
+      routes:
+        /v1/messages: Messages
+        /v1/messages/count_tokens: AnthropicTokenCount
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -44,7 +50,17 @@ spec:
           kind: AgentgatewayBackend
           name: anthropic
 ---
-# kagent side: a model config with no key, pointed at agentgateway.
+# kagent side: a model config pointed at agentgateway. kagent's Go runtime won't start its
+# Anthropic client without some key, so it gets a placeholder; agentgateway drops it and sends the
+# WIF token instead. No real key exists anywhere in the cluster.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentgateway-placeholder
+  namespace: kagent
+stringData:
+  ANTHROPIC_API_KEY: placeholder-agentgateway-adds-the-real-credential
+---
 apiVersion: api.kagent.dev/v1alpha3
 kind: ModelConfig
 metadata:
@@ -54,5 +70,7 @@ spec:
   provider: Anthropic
   model: claude-haiku-4-5
   stream: true
+  apiKeySecret: agentgateway-placeholder
+  apiKeySecretKey: ANTHROPIC_API_KEY
   anthropic:
     baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080
