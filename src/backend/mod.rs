@@ -5,7 +5,7 @@
 //! receives normalized [`SessionEvent`]s. The UI never knows which transport
 //! is underneath.
 
-mod kagent;
+pub mod kagent;
 pub mod stream_json;
 
 use serde::{Deserialize, Serialize};
@@ -121,6 +121,8 @@ pub enum SessionEvent {
     /// The backend learned or changed its resumable id.
     SessionId(String),
     AssistantText(String),
+    /// A streamed piece of the assistant's reply: appended to the reply in progress.
+    AssistantChunk(String),
     ToolUse {
         id: String,
         name: String,

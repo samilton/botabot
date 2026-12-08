@@ -5,11 +5,13 @@ mod auth;
 mod backend;
 mod fleet;
 mod history;
+mod server;
 mod session;
+mod settings;
 mod store;
 mod theme;
 
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -18,6 +20,16 @@ fn main() {
         ely_core::init(cx).expect("Ely failed to start");
         theme::install(cx);
         fleet::bind_keys(cx);
+        cx.set_menus(vec![Menu {
+            name: "Botabot".into(),
+            items: vec![
+                MenuItem::action("Settings…", fleet::OpenSettings),
+                MenuItem::action("Keyboard Shortcuts", fleet::ShowShortcuts),
+                MenuItem::separator(),
+                MenuItem::action("Quit Botabot", fleet::Quit),
+            ],
+            disabled: false,
+        }]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         cx.open_window(

@@ -1,0 +1,39 @@
+# A Kubernetes helper agent (kagent 1.0 ships no prebuilt agents). It runs in a gVisor sandbox
+# under Substrate, reads the cluster through kagent's built-in tool server, and gets its model
+# through agentgateway.
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: k8s-helper
+  namespace: kagent
+spec:
+  description: Answers questions about this Kubernetes cluster, read-only.
+  modelConfig:
+    name: claude-via-agentgateway
+  systemPrompt: |
+    You help people understand and operate this Kubernetes cluster. Use your tools to look
+    things up rather than guessing. You are read-only: describe changes, don't make them.
+  tools:
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: kagent-tool-server
+    # Shows the identity this agent's tool calls carry (lab/cluster/whoami-mcp.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: whoami
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: k8s-helper
+  namespace: kagent
+  labels:
+    botabot.dev/kind: operations
+spec:
+  template:
+    ref:
+      name: k8s-helper
+  harnessRef:
+    name: kagent-default

@@ -95,6 +95,11 @@ resource "azuread_application" "whoami" {
   sign_in_audience = "AzureADMyOrg"
   owners           = local.owners
 
+  # The URI is set by azuread_application_identifier_uri; don't let this resource remove it.
+  lifecycle {
+    ignore_changes = [identifier_uris]
+  }
+
   api {
     requested_access_token_version = 2
     oauth2_permission_scope {
@@ -134,6 +139,11 @@ resource "azuread_application" "agent" {
   sign_in_audience = "AzureADMyOrg"
   owners           = local.owners
   notes            = "kagent agent ${each.value}"
+
+  # The URI is set by azuread_application_identifier_uri; don't let this resource remove it.
+  lifecycle {
+    ignore_changes = [identifier_uris]
+  }
 
   # Put the user's security-group IDs in access tokens issued to this API,
   # so agentgateway can authorize on `groups`.
@@ -205,6 +215,86 @@ resource "azuread_service_principal_delegated_permission_grant" "agent_whoami" {
 }
 
 # ---------------------------------------------------------------------------
+# Botabot server API: the app signs in to this; the server checks the token's
+# audience and the Botabot.User role, then talks to kagent for the user.
+# ---------------------------------------------------------------------------
+
+resource "random_uuid" "server_scope" {}
+resource "random_uuid" "server_role_user" {}
+resource "random_uuid" "server_role_admin" {}
+
+resource "azuread_application" "server" {
+  display_name     = "${var.prefix}-server"
+  sign_in_audience = "AzureADMyOrg"
+  owners           = local.owners
+  notes            = "Botabot server API (Stage 1)"
+
+  # The URI is set by azuread_application_identifier_uri; don't let this resource remove it.
+  lifecycle {
+    ignore_changes = [identifier_uris]
+  }
+
+  api {
+    requested_access_token_version = 2
+    oauth2_permission_scope {
+      id                         = random_uuid.server_scope.result
+      value                      = "access_as_user"
+      type                       = "User"
+      enabled                    = true
+      admin_consent_display_name = "Use Botabot as the signed-in user"
+      admin_consent_description  = "Lets the Botabot app call the Botabot server for the user."
+      user_consent_display_name  = "Use Botabot as you"
+      user_consent_description   = "Lets the Botabot app call the Botabot server for you."
+    }
+  }
+
+  app_role {
+    id                   = random_uuid.server_role_user.result
+    value                = "Botabot.User"
+    display_name         = "Botabot user"
+    description          = "May use the Botabot server."
+    allowed_member_types = ["User"]
+    enabled              = true
+  }
+
+  app_role {
+    id                   = random_uuid.server_role_admin.result
+    value                = "Botabot.Admin"
+    display_name         = "Botabot admin"
+    description          = "May manage the Botabot server's agent catalog."
+    allowed_member_types = ["User"]
+    enabled              = true
+  }
+}
+
+resource "azuread_application_identifier_uri" "server" {
+  application_id = azuread_application.server.id
+  identifier_uri = "api://${azuread_application.server.client_id}"
+}
+
+resource "azuread_service_principal" "server" {
+  client_id = azuread_application.server.client_id
+  owners    = local.owners
+  # Only people assigned a role get a token for the server at all.
+  app_role_assignment_required = true
+}
+
+# Let `az account get-access-token --scope api://<server>/access_as_user` work for testing.
+resource "azuread_application_pre_authorized" "server_azure_cli" {
+  application_id       = azuread_application.server.id
+  authorized_client_id = "04b07795-8ddb-461a-bbee-02f9e1bf7b46" # Microsoft Azure CLI
+  permission_ids       = [random_uuid.server_scope.result]
+}
+
+# Assigning a *group* to a role needs Entra ID P1, so the lab assigns its owners directly.
+resource "azuread_app_role_assignment" "server_owner_user" {
+  for_each            = toset(local.owners)
+  app_role_id         = random_uuid.server_role_user.result
+  principal_object_id = each.value
+  resource_object_id  = azuread_service_principal.server.object_id
+}
+
+# ---------------------------------------------------------------------------
 # Botabot desktop app (public client, auth code + PKCE on a loopback port)
 # ---------------------------------------------------------------------------
 
@@ -230,6 +320,14 @@ resource "azuread_application" "botabot" {
     }
   }
 
+  required_resource_access {
+    resource_app_id = azuread_application.server.client_id
+    resource_access {
+      id   = random_uuid.server_scope.result
+      type = "Scope"
+    }
+  }
+
   dynamic "required_resource_access" {
     for_each = var.agents
     content {
@@ -252,6 +350,12 @@ resource "azuread_service_principal_delegated_permission_grant" "botabot_graph" 
   service_principal_object_id          = azuread_service_principal.botabot.object_id
   resource_service_principal_object_id = data.azuread_service_principal.msgraph.object_id
   claim_values                         = local.graph_oidc
+}
+
+resource "azuread_service_principal_delegated_permission_grant" "botabot_server" {
+  service_principal_object_id          = azuread_service_principal.botabot.object_id
+  resource_service_principal_object_id = azuread_service_principal.server.object_id
+  claim_values                         = ["access_as_user"]
 }
 
 resource "azuread_service_principal_delegated_permission_grant" "botabot_agent" {
@@ -285,6 +389,10 @@ resource "local_file" "lab_json" {
     jwks_uri           = "https://login.microsoftonline.com/${local.tenant_id}/discovery/v2.0/keys"
     operators_group_id = azuread_group.operators.object_id
     botabot_client_id  = azuread_application.botabot.client_id
+    server = {
+      client_id = azuread_application.server.client_id
+      scope     = "api://${azuread_application.server.client_id}/access_as_user"
+    }
     whoami = {
       client_id = azuread_application.whoami.client_id
       scope     = "api://${azuread_application.whoami.client_id}/access_as_user"
@@ -293,7 +401,7 @@ resource "local_file" "lab_json" {
   })
 }
 
-# Consumed by Botabot (copy to ~/.config/botabot/auth.json; lab/up.sh does this).
+# Consumed by Botabot (copy to auth.json in Botabot's config folder; lab/up.sh does this).
 resource "local_file" "botabot_auth" {
   filename        = "${path.module}/../out/botabot-auth.json"
   file_permission = "0644"
@@ -325,6 +433,27 @@ output "tenant_id" {
 
 output "botabot_client_id" {
   value = azuread_application.botabot.client_id
+}
+
+output "server" {
+  value = {
+    client_id = azuread_application.server.client_id
+    scope     = "api://${azuread_application.server.client_id}/access_as_user"
+  }
+}
+
+# Environment for `cargo run -p botabot-server` against this tenant.
+resource "local_file" "server_env" {
+  filename        = "${path.module}/../out/server.env"
+  file_permission = "0644"
+  content = join("\n", [
+    "BOTABOT_TENANT_ID=${local.tenant_id}",
+    "BOTABOT_SERVER_CLIENT_ID=${azuread_application.server.client_id}",
+    "BOTABOT_DESKTOP_CLIENT_ID=${azuread_application.botabot.client_id}",
+    "BOTABOT_SERVER_SCOPE=api://${azuread_application.server.client_id}/access_as_user",
+    "BOTABOT_REQUIRED_ROLE=Botabot.User",
+    "",
+  ])
 }
 
 output "operators_group_id" {

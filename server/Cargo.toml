@@ -1,0 +1,24 @@
+[package]
+name = "botabot-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Botabot server: signs people in with OIDC and (later) runs their agent sessions"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+env_logger = "0.11"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+log = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+rand = "0.8"
+rsa = "0.9"
+tower = { version = "0.5", features = ["util"] }

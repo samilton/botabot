@@ -63,7 +63,12 @@ envsubst '${ISSUER} ${JWKS_URI} ${GROUP_ID} ${AUDIENCES}' < manifests/policy.yam
 kubectl -n agentgateway-system rollout status deploy/agentgateway-proxy --timeout=3m
 
 say "Botabot sign-in config"
-dest="${XDG_CONFIG_HOME:-$HOME/.config}/botabot/auth.json"
+# Botabot's config folder (Rust's dirs::config_dir): Application Support on macOS, XDG elsewhere.
+if [[ $(uname) == Darwin ]]; then
+  dest="$HOME/Library/Application Support/botabot/auth.json"
+else
+  dest="${XDG_CONFIG_HOME:-$HOME/.config}/botabot/auth.json"
+fi
 mkdir -p "$(dirname "$dest")"
 if [[ -f $dest ]] && ! cmp -s out/botabot-auth.json "$dest"; then
   cp "$dest" "$dest.bak.$(date +%s)"

@@ -5,11 +5,12 @@
 //! refresh token, and mints an access token per agent API scope on demand. Entra
 //! refresh tokens work across resources, so one sign-in covers every agent.
 //!
-//! Configuration comes from `~/.config/botabot/auth.json` (or `BOTABOT_AUTH_FILE`),
+//! Configuration comes from `auth.json` in the config folder (`dirs::config_dir()/botabot`:
+//! Application Support on macOS, `~/.config` on Linux, `%APPDATA%` on Windows) (or `BOTABOT_AUTH_FILE`),
 //! which `lab/tofu` generates:
 //! `{"tenant_id": "...", "client_id": "...", "agent_scopes": {"kagent/k8s-agent": "api://.../access_as_user"}}`
 //!
-//! Tokens are cached in `~/.config/botabot/tokens.json` with 0600 permissions.
+//! Tokens are cached in `tokens.json` beside it with 0600 permissions.
 //! (Lab-grade; an OS keychain would be the production choice.)
 
 use std::collections::HashMap;

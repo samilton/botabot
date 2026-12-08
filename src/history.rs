@@ -179,6 +179,10 @@ pub fn load_transcript(cwd: &str, id: &str, limit: usize) -> Vec<Entry> {
         for ev in translate(&v) {
             match ev {
                 SessionEvent::AssistantText(t) => entries.push(Entry::Assistant(t)),
+                SessionEvent::AssistantChunk(t) => match entries.last_mut() {
+                    Some(Entry::Assistant(reply)) => reply.push_str(&t),
+                    _ => entries.push(Entry::Assistant(t)),
+                },
                 SessionEvent::ToolUse { id, name, input } => entries.push(Entry::Tool {
                     id,
                     name,

@@ -38,6 +38,8 @@ pub fn save(configs: &[SessionConfig]) {
 #[serde(default)]
 pub struct Settings {
     pub appearance: crate::theme::Appearance,
+    /// The Botabot server to sign in to, e.g. https://botabot.example.org.
+    pub server_url: Option<String>,
 }
 
 fn settings_path() -> Option<PathBuf> {

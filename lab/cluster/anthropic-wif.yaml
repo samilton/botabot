@@ -1,0 +1,117 @@
+# Model access with no API key: Anthropic Workload Identity Federation (WIF).
+#
+# The refresher's service account gets a Kubernetes token with audience https://api.anthropic.com,
+# swaps it at https://api.anthropic.com/v1/oauth/token for a short-lived Anthropic token
+# (sk-ant-oat01-...), and keeps it in the `anthropic-wif-token` Secret. agentgateway reads that
+# Secret for its Anthropic backend; kagent's model config points at agentgateway and holds no key.
+#
+# Before applying, register this cluster in the Claude Console (issuer + inline JWKS, a service
+# account, and a federation rule matching
+#   subject  system:serviceaccount:agentgateway-system:anthropic-wif
+#   audience https://api.anthropic.com)
+# Its IDs go in the `anthropic-wif` ConfigMap, created from a file kept out of git
+# (lab/out/anthropic-wif.env, see lab/cluster/README.md):
+#   kubectl -n agentgateway-system create configmap anthropic-wif \
+#     --from-env-file=lab/out/anthropic-wif.env --dry-run=client -o yaml | kubectl apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: anthropic-wif
+  namespace: agentgateway-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: anthropic-wif
+  namespace: agentgateway-system
+rules:
+  # Only the one Secret it maintains.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [anthropic-wif-token]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: anthropic-wif
+  namespace: agentgateway-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: anthropic-wif
+subjects:
+  - kind: ServiceAccount
+    name: anthropic-wif
+    namespace: agentgateway-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anthropic-wif
+  namespace: agentgateway-system
+  labels: {app: anthropic-wif}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: anthropic-wif}
+  template:
+    metadata:
+      labels: {app: anthropic-wif}
+    spec:
+      serviceAccountName: anthropic-wif
+      automountServiceAccountToken: true   # for writing the Secret
+      containers:
+        - name: refresher
+          image: alpine/k8s:1.37.3
+          envFrom:
+            - configMapRef: {name: anthropic-wif}
+          env:
+            - {name: ANTHROPIC_IDENTITY_TOKEN_FILE, value: /var/run/secrets/anthropic.com/token}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              while true; do
+                body=$(jq -n \
+                  --arg a "$(cat "$ANTHROPIC_IDENTITY_TOKEN_FILE")" \
+                  --arg r "$ANTHROPIC_FEDERATION_RULE_ID" \
+                  --arg o "$ANTHROPIC_ORGANIZATION_ID" \
+                  --arg s "${ANTHROPIC_SERVICE_ACCOUNT_ID:-}" \
+                  --arg w "${ANTHROPIC_WORKSPACE_ID:-}" \
+                  '{grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: $a,
+                    federation_rule_id: $r, organization_id: $o}
+                   + (if $s != "" then {service_account_id: $s} else {} end)
+                   + (if $w != "" then {workspace_id: $w} else {} end)')
+                resp=$(curl -sS -X POST https://api.anthropic.com/v1/oauth/token \
+                  -H 'content-type: application/json' -d "$body")
+                token=$(jq -r '.access_token // empty' <<<"$resp")
+                if [[ -z $token ]]; then
+                  echo "exchange failed: $(jq -c '.error // .' <<<"$resp")"
+                  sleep 30; continue
+                fi
+                ttl=$(jq -r '.expires_in // 3600' <<<"$resp")
+                kubectl create secret generic anthropic-wif-token \
+                  --from-literal=Authorization="$token" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+                echo "$(date -u +%FT%TZ) refreshed Anthropic token, valid ${ttl}s"
+                # Renew at two-thirds of its lifetime.
+                sleep $(( ttl * 2 / 3 ))
+              done
+          volumeMounts:
+            - {name: anthropic-token, mountPath: /var/run/secrets/anthropic.com, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        - name: anthropic-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: https://api.anthropic.com
+                  # Anthropic accepts each token (jti) once. A 10-minute token is rotated by the
+                  # kubelet every ~8 minutes, well inside the ~40 minutes between exchanges.
+                  expirationSeconds: 600
+                  path: token

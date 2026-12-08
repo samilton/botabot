@@ -225,6 +225,16 @@ impl Session {
             }
             SessionEvent::SessionId(id) => self.set_resume_id(id, cx),
             SessionEvent::AssistantText(text) => self.push(Entry::Assistant(text), cx),
+            SessionEvent::AssistantChunk(text) => match self.transcript.last_mut() {
+                Some(Entry::Assistant(reply)) => {
+                    reply.push_str(&text);
+                    self.last_activity = Instant::now();
+                    self.unread = true;
+                    self.scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+                _ => self.push(Entry::Assistant(text), cx),
+            },
             SessionEvent::ToolUse { id, name, input } => {
                 let summary = summarize_input(&input);
                 self.push(Entry::Tool { id, name, summary, result: None }, cx);
