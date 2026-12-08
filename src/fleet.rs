@@ -490,13 +490,13 @@ impl Fleet {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Primary,
     Ghost,
     Danger,
 }
 
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<gpui::Div> {
+pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<gpui::Div> {
     let (bg, hover, fg) = match kind {
         Kind::Primary => (theme::accent(), theme::accent_hover(), theme::on_accent()),
         Kind::Ghost => (theme::panel_bg(), theme::hover_bg(), theme::text()),

@@ -5,6 +5,7 @@ mod auth;
 mod backend;
 mod fleet;
 mod history;
+mod server;
 mod session;
 mod settings;
 mod store;

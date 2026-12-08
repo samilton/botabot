@@ -1,3 +1,7 @@
+[workspace]
+# The desktop app (this package) and the Botabot server.
+members = [".", "server"]
+
 [package]
 name = "botabot"
 version = "0.1.0"
