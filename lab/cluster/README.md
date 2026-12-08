@@ -10,6 +10,8 @@ agentgateway v1.8:
 | `k8s-helper.yaml` | A kagent-runtime agent that answers questions about the cluster (label `botabot.dev/kind=operations`). |
 | `coder.yaml` | A coding agent: Claude Code on the `claude-default` harness, in a gVisor sandbox (label `botabot.dev/kind=coding`). |
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |
+| `kagent-gateway.yaml` | agentgateway in front of the kagent controller (A2A and MCP). |
+| `github-access.yaml` | Git access limited to two GitHub organizations, through a gateway that adds short-lived GitHub App tokens. |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 
@@ -41,6 +43,58 @@ kubectl -n agentgateway-system create configmap anthropic-wif \
 
 If the exchange fails, the Console's *Authentication events* tab says why (a subject typo shows
 up as `match_subject_prefix`).
+
+## GitHub access (two organizations)
+
+`github-access.yaml` lets coding agents clone and push only in **elevatdTraining** and
+**BubbleTimeCapsule**. Sandboxes reach GitHub only through the `git` agentgateway, which routes
+those two organizations' paths, each with its own short-lived token, and returns 404 for
+anything else. Agents get it through `egressPolicyRefs: [github-via-gateway]`; nothing else
+gives a sandbox a route to GitHub (from `coder`, `git ls-remote https://github.com/...` fails
+with "Could not resolve host"). `coder`'s prompt has it run, once per session:
+
+```sh
+git config --global url."http://git.agentgateway-system.svc.cluster.local:8080/".insteadOf https://github.com/
+```
+
+after which ordinary `https://github.com/<org>/<repo>` URLs work. (A custom image could bake
+this into `/etc/gitconfig` instead.)
+
+**One GitHub App per organization**, created under the organization (Settings → Developer
+settings → GitHub Apps → New GitHub App):
+
+| Setting | Value |
+|---|---|
+| Webhook | Off (untick *Active*) |
+| Repository permissions | Contents: **Read and write** · Pull requests: **Read and write** · Metadata: Read (required) |
+| Optional | Issues: Read and write · Checks: Read · Commit statuses: Read |
+| Leave at *No access* | Workflows, Administration, Secrets, Environments, everything else |
+| Organization / account permissions | None |
+| Where can it be installed | Only on this account |
+
+Then **Generate a private key** (a `.pem` downloads) and note the **App ID**. **Install App** →
+*Only select repositories* → pick the ones agents may use, and note the **installation ID**
+(the number at the end of the installation's settings URL). Load them from your own machine;
+the key never needs to go anywhere else:
+
+```sh
+scp <key>.pem botabot@botabot-lab:/tmp/key.pem
+ssh botabot@botabot-lab 'kubectl -n agentgateway-system create secret generic github-app-elevatd \
+  --from-file=private-key.pem=/tmp/key.pem --from-literal=app-id=<app id> \
+  --from-literal=installation-id=<installation id> && shred -u /tmp/key.pem'
+```
+
+(and `github-app-bubble` for BubbleTimeCapsule). In each organization, add a **ruleset** on
+default branches: require a pull request, block force pushes and deletions, and don't add the
+App to the bypass list.
+
+The refresher image is alpine/k8s plus openssl, built on the VM:
+
+```sh
+mkdir -p ~/github-token-img && cd ~/github-token-img
+printf 'FROM alpine/k8s:1.37.3\nRUN apk add --no-cache openssl\n' > Dockerfile
+docker build -t botabot/github-token:0.1 . && kind load docker-image botabot/github-token:0.1 --name botabot-lab
+```
 
 ## The whoami image
 

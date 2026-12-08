@@ -99,17 +99,24 @@ impl Session {
         }
     }
 
-    /// Replay the saved Claude Code transcript for a resumable session.
+    /// Replay a resumable session's earlier transcript: Claude Code's from its session file on
+    /// disk, kagent's from the controller (which keeps every session's turns).
     pub fn load_history(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.config.resume.clone().filter(|s| !s.is_empty()) else { return };
-        if self.config.backend == BackendKind::Kagent {
-            return;
-        }
-        let cwd = self.config.cwd.clone();
+        let config = self.config.clone();
         cx.spawn(async move |this, cx| {
-            let entries = cx
+            let (entries, source) = cx
                 .background_executor()
-                .spawn(async move { history::load_transcript(&cwd, &id, 400) })
+                .spawn(async move {
+                    if config.backend == BackendKind::Kagent {
+                        match backend::kagent::load_history(&config) {
+                            Ok(events) => (history::entries_from_events(events, 400), "kagent"),
+                            Err(e) => (vec![Entry::Notice(format!("Couldn't load earlier messages from kagent: {e:#}"))], ""),
+                        }
+                    } else {
+                        (history::load_transcript(&config.cwd, &id, 400), "disk")
+                    }
+                })
                 .await;
             if entries.is_empty() {
                 return;
@@ -117,7 +124,9 @@ impl Session {
             let _ = this.update(cx, |s, cx| {
                 let count = entries.len();
                 let mut merged: Vec<Entry> = entries;
-                merged.push(Entry::Notice(format!("— {count} earlier messages loaded from disk —")));
+                if !source.is_empty() {
+                    merged.push(Entry::Notice(format!("— {count} earlier messages loaded from {source} —")));
+                }
                 merged.append(&mut s.transcript);
                 s.transcript = merged;
                 s.scroll.scroll_to_bottom();
@@ -224,6 +233,7 @@ impl Session {
                 cx.notify();
             }
             SessionEvent::SessionId(id) => self.set_resume_id(id, cx),
+            SessionEvent::UserPrompt(text) => self.push(Entry::User(text), cx),
             SessionEvent::AssistantText(text) => self.push(Entry::Assistant(text), cx),
             SessionEvent::AssistantChunk(text) => match self.transcript.last_mut() {
                 Some(Entry::Assistant(reply)) => {

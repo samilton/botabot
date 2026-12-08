@@ -43,6 +43,14 @@ spec:
     run it or its tests and report what you ran and what happened. Keep changes small and
     explain them briefly. If something you need is missing (a tool, a credential, network
     access), say so instead of working around it.
+
+    GitHub: you reach it only through the git gateway, which allows the elevatdTraining and
+    BubbleTimeCapsule organizations and adds credentials itself; never ask for or use a token.
+    Before your first git command in a session, run:
+      git config --global url."http://git.agentgateway-system.svc.cluster.local:8080/".insteadOf https://github.com/
+    Then use ordinary https://github.com/<org>/<repo> URLs. Clone into /data/workspace/<repo>,
+    work on a new branch, and push that branch; the default branch is protected. If the
+    gateway answers "route not found", the repository is outside what you're allowed.
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
@@ -57,3 +65,6 @@ spec:
       name: coder
   harnessRef:
     name: claude-default
+  # GitHub only through the git gateway (github-access.yaml), never github.com directly.
+  egressPolicyRefs:
+    - name: github-via-gateway

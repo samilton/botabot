@@ -120,6 +120,8 @@ pub enum SessionEvent {
     },
     /// The backend learned or changed its resumable id.
     SessionId(String),
+    /// A prompt the person sent earlier: only from history replay (live prompts are added by the UI).
+    UserPrompt(String),
     AssistantText(String),
     /// A streamed piece of the assistant's reply: appended to the reply in progress.
     AssistantChunk(String),

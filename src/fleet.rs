@@ -777,29 +777,8 @@ impl Fleet {
                     .gap_1()
                     .children(cards),
             )
+            // Sign-in sits at the very bottom. Settings (⌘,) and shortcuts (⌘/) are in the app menu.
             .when(self.auth_configured, |d| d.child(self.render_account(cx)))
-            .child(
-                div()
-                    .p_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme::text_faint())
-                    .child(
-                        button("shortcuts", "⌨ Shortcuts", Kind::Ghost).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.shortcuts_open = true;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button("settings", "⚙ Settings", Kind::Ghost)
-                            .on_click(|_, _, cx| crate::settings::open(cx)),
-                    ),
-            )
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {

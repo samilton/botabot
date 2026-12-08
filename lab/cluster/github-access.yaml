@@ -1,0 +1,227 @@
+# GitHub access for coding agents, limited to two organizations: elevatdTraining and
+# BubbleTimeCapsule. Each org works once its GitHub App's key is loaded (below); until then the
+# refresher skips it and GitHub refuses that org's private repos.
+#
+#   agent sandbox ──git──▶ agentgateway "git" ──▶ github.com
+#                          │ /elevatdTraining/*    → that org's token
+#                          │ /BubbleTimeCapsule/*  → that org's token
+#                          └ anything else         → 404
+#
+# Three layers, each enough on its own to stop most mistakes:
+#  1. Network: sandboxes get no route to github.com, only to this gateway (EgressPolicy below).
+#     Repositories outside the two organizations, public ones included, can't be reached.
+#  2. Credential: each org's token comes from a GitHub App installed only on that org's chosen
+#     repositories, minted with only contents + pull-requests permissions, for one hour. The agent
+#     never sees it; the gateway adds it.
+#  3. GitHub: rulesets on each org protect default branches (pull request required, no force
+#     pushes), and the App is not allowed to bypass them, so agents work on branches and open PRs.
+#
+# Before applying, for each org (see lab/cluster/README.md, "GitHub access"):
+#   kubectl -n agentgateway-system create secret generic github-app-elevatd \
+#     --from-file=private-key.pem=<downloaded key> --from-literal=app-id=<id> \
+#     --from-literal=installation-id=<id>
+#   (and github-app-bubble for BubbleTimeCapsule)
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: github-token
+  namespace: agentgateway-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: github-token
+  namespace: agentgateway-system
+rules:
+  # Reads the Apps' keys; writes only the short-lived token Secrets.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [github-app-elevatd, github-app-bubble]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [github-git-elevatd, github-git-bubble]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: github-token
+  namespace: agentgateway-system
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: github-token}
+subjects:
+  - {kind: ServiceAccount, name: github-token, namespace: agentgateway-system}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token
+  namespace: agentgateway-system
+data:
+  # What each org's token may do. Leave out workflows, administration and secrets: agents
+  # mustn't change CI or repository settings.
+  PERMISSIONS: '{"contents":"write","pull_requests":"write","metadata":"read"}'
+  # Optional: narrow a token below the App's installation, e.g. '["adaptabot"]'. Empty = every
+  # repository the App is installed on in that org.
+  REPOSITORIES_ELEVATD: ''
+  REPOSITORIES_BUBBLE: ''
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: github-token
+  namespace: agentgateway-system
+  labels: {app: github-token}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: github-token}
+  template:
+    metadata:
+      labels: {app: github-token}
+    spec:
+      serviceAccountName: github-token
+      containers:
+        - name: refresher
+          # alpine/k8s + openssl, built on the lab VM (README: "GitHub access").
+          image: botabot/github-token:0.1
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef: {name: github-token}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+              # One org: App JWT (RS256, 9 minutes) -> installation token (1 hour) -> Secret.
+              mint() {  # app-secret token-secret repositories-json
+                local app=$1 out=$2 repos=$3 dir
+                # An org whose App isn't set up yet is skipped, not retried.
+                if ! kubectl get secret "$app" >/dev/null 2>&1; then
+                  echo "$(date -u +%FT%TZ) $out: skipped, no $app Secret yet"
+                  return 0
+                fi
+                dir=$(mktemp -d)
+                kubectl get secret "$app" -o json | jq -r '.data["private-key.pem"]' | base64 -d > "$dir/key.pem"
+                local app_id inst now header claims sig jwt body resp token
+                app_id=$(kubectl get secret "$app" -o jsonpath='{.data.app-id}' | base64 -d)
+                inst=$(kubectl get secret "$app" -o jsonpath='{.data.installation-id}' | base64 -d)
+                now=$(date +%s)
+                header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+                claims=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now-60)) $((now+540)) "$app_id" | b64url)
+                sig=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$dir/key.pem" | b64url)
+                rm -rf "$dir"
+                jwt="$header.$claims.$sig"
+                body=$(jq -n --argjson p "$PERMISSIONS" --arg r "$repos" \
+                  '{permissions: $p} + (if $r != "" then {repositories: ($r | fromjson)} else {} end)')
+                resp=$(curl -sS -X POST "https://api.github.com/app/installations/$inst/access_tokens" \
+                  -H "Authorization: Bearer $jwt" -H "Accept: application/vnd.github+json" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" -d "$body")
+                token=$(jq -r '.token // empty' <<<"$resp")
+                if [[ -z $token ]]; then
+                  echo "$(date -u +%FT%TZ) $out: minting failed: $(jq -c '{message, status}' <<<"$resp")"
+                  return 1
+                fi
+                # git over HTTPS uses Basic x-access-token:<token>; the backend adds the "Basic " prefix.
+                kubectl create secret generic "$out" \
+                  --from-literal=Authorization="$(printf 'x-access-token:%s' "$token" | openssl base64 -A)" \
+                  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+                echo "$(date -u +%FT%TZ) $out: refreshed, expires $(jq -r .expires_at <<<"$resp")"
+              }
+              while true; do
+                ok=true
+                mint github-app-elevatd github-git-elevatd "$REPOSITORIES_ELEVATD" || ok=false
+                mint github-app-bubble github-git-bubble "$REPOSITORIES_BUBBLE" || ok=false
+                # Tokens last an hour: renew every 40 minutes, retry soon after a failure.
+                $ok && sleep 2400 || sleep 60
+              done
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+---
+# github.com, once per org, each adding that org's token.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: github-elevatd
+  namespace: agentgateway-system
+spec:
+  static: {host: github.com, port: 443}
+  policies:
+    tls: {sni: github.com}
+    auth:
+      secretRef: {name: github-git-elevatd}
+      # agentgateway prefixes "Bearer " by default; git over HTTPS wants Basic.
+      location:
+        header: {name: Authorization, prefix: "Basic "}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: github-bubble
+  namespace: agentgateway-system
+spec:
+  static: {host: github.com, port: 443}
+  policies:
+    tls: {sni: github.com}
+    auth:
+      secretRef: {name: github-git-bubble}
+      # agentgateway prefixes "Bearer " by default; git over HTTPS wants Basic.
+      location:
+        header: {name: Authorization, prefix: "Basic "}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: git
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8080
+      allowedRoutes:
+        namespaces: {from: Same}
+---
+# Only the two organizations' paths are routed; everything else gets a 404. GitHub treats
+# owner names case-insensitively, so both spellings are listed.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: git
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: git
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /elevatdTraining/}
+        - path: {type: PathPrefix, value: /elevatdtraining/}
+      filters:
+        - type: URLRewrite
+          urlRewrite: {hostname: github.com}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: github-elevatd}
+    - matches:
+        - path: {type: PathPrefix, value: /BubbleTimeCapsule/}
+        - path: {type: PathPrefix, value: /bubbletimecapsule/}
+      filters:
+        - type: URLRewrite
+          urlRewrite: {hostname: github.com}
+      backendRefs:
+        - {group: agentgateway.dev, kind: AgentgatewayBackend, name: github-bubble}
+---
+# The only GitHub route a sandbox gets: the gateway above, with no credential (it adds its own).
+# Agents that may use git reference this policy (Agent.spec.egressPolicyRefs).
+apiVersion: api.kagent.dev/v1alpha3
+kind: EgressPolicy
+metadata:
+  name: github-via-gateway
+  namespace: kagent
+spec:
+  destinations:
+    - origin: http://git.agentgateway-system.svc.cluster.local:8080

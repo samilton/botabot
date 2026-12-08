@@ -8,7 +8,8 @@ One coding agent, wired for model access, tools, identity and egress. Fields are
 flowchart LR
     agent[Agent coder] --> tpl[AgentTemplate coder]
     agent --> h[Harness claude-default]
-    agent --> ep[EgressPolicy github-push]
+    agent --> ep[EgressPolicy github-via-gateway]
+    ep --> gw[agentgateway git: two orgs, App tokens]
     tpl --> mc[ModelConfig claude-coder]
     tpl --> mcp1[RemoteMCPServer whoami]
     tpl --> mcp2[RemoteMCPServer github]
@@ -128,22 +129,22 @@ spec:
   harnessRef:
     name: claude-default                                 # ✅ Claude Code in gVisor
   egressPolicyRefs:
-    - name: github-push                                  # 🔜
+    - name: github-via-gateway                           # ✅
 ---
-# 🔜 git push without the agent ever holding the token: the egress gateway adds it.
+# ✅ GitHub only through agentgateway: the sandbox can't resolve github.com at all.
 apiVersion: api.kagent.dev/v1alpha3
 kind: EgressPolicy
 metadata:
-  name: github-push
+  name: github-via-gateway
   namespace: kagent
 spec:
   destinations:
-    - origin: https://github.com
-      authentication:
-        header: Authorization
-        prefix: "Basic "
-        secretKeyRef: {name: github-app-token, key: basic}
+    - origin: http://git.agentgateway-system.svc.cluster.local:8080
 ```
+
+The `git` gateway routes `/<org>/…` for allowed organizations only (anything else: `route not
+found`) and adds that org's GitHub App token, minted hourly with contents and pull-request
+access. The agent never holds a credential. Full manifests: `lab/cluster/github-access.yaml`.
 
 ## What each piece controls
 
@@ -153,4 +154,5 @@ spec:
 | Which tools, which of their functions, approvals | `AgentTemplate.tools` |
 | Who the agent is to tools | `actorJwt` on `RemoteMCPServer` / `ModelConfig` + `Agent` labels |
 | What the sandbox can reach, with what credential | `EgressPolicy` (+ the harness's grants) |
+| Which GitHub orgs and repos | `git` gateway routes + each org's GitHub App installation |
 | Runtime and isolation | `Harness` (`claude-default`, gVisor) |

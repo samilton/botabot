@@ -177,34 +177,55 @@ pub fn load_transcript(cwd: &str, id: &str, limit: usize) -> Vec<Entry> {
             continue;
         }
         for ev in translate(&v) {
-            match ev {
-                SessionEvent::AssistantText(t) => entries.push(Entry::Assistant(t)),
-                SessionEvent::AssistantChunk(t) => match entries.last_mut() {
-                    Some(Entry::Assistant(reply)) => reply.push_str(&t),
-                    _ => entries.push(Entry::Assistant(t)),
-                },
-                SessionEvent::ToolUse { id, name, input } => entries.push(Entry::Tool {
-                    id,
-                    name,
-                    summary: summarize_input(&input),
-                    result: None,
-                }),
-                SessionEvent::ToolResult { id, is_error, text } => {
-                    if let Some(Entry::Tool { result, .. }) = entries
-                        .iter_mut()
-                        .rev()
-                        .find(|e| matches!(e, Entry::Tool { id: tid, .. } if *tid == id))
-                    {
-                        *result = Some((is_error, text));
-                    }
-                }
-                _ => {}
+            // Claude Code's notices are about the live process, not the conversation.
+            if !matches!(ev, SessionEvent::Notice(_)) {
+                replay(&mut entries, ev);
             }
         }
     }
     let skip = entries.len().saturating_sub(limit);
     entries.drain(..skip);
     entries
+}
+
+/// Rebuilds transcript entries from replayed events (most recent `limit`).
+pub fn entries_from_events(events: Vec<SessionEvent>, limit: usize) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for ev in events {
+        replay(&mut entries, ev);
+    }
+    let skip = entries.len().saturating_sub(limit);
+    entries.drain(..skip);
+    entries
+}
+
+/// Adds one replayed event to a transcript, the way a live session would show it.
+fn replay(entries: &mut Vec<Entry>, ev: SessionEvent) {
+    match ev {
+        SessionEvent::UserPrompt(t) => entries.push(Entry::User(t)),
+        SessionEvent::AssistantText(t) => entries.push(Entry::Assistant(t)),
+        SessionEvent::AssistantChunk(t) => match entries.last_mut() {
+            Some(Entry::Assistant(reply)) => reply.push_str(&t),
+            _ => entries.push(Entry::Assistant(t)),
+        },
+        SessionEvent::ToolUse { id, name, input } => entries.push(Entry::Tool {
+            id,
+            name,
+            summary: summarize_input(&input),
+            result: None,
+        }),
+        SessionEvent::ToolResult { id, is_error, text } => {
+            if let Some(Entry::Tool { result, .. }) = entries
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Entry::Tool { id: tid, .. } if *tid == id))
+            {
+                *result = Some((is_error, text));
+            }
+        }
+        SessionEvent::Notice(t) => entries.push(Entry::Notice(t)),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
