@@ -1,0 +1,58 @@
+# agentgateway as the model proxy: kagent agents call http://llm.agentgateway-system.svc.cluster.local:8080
+# with no credential; agentgateway adds the Anthropic token (kept fresh by anthropic-wif.yaml) and
+# forwards to api.anthropic.com. One place to see, limit and audit every model call.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: llm
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      port: 8080
+      protocol: HTTP
+      allowedRoutes:
+        namespaces: {from: Same}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: anthropic
+  namespace: agentgateway-system
+spec:
+  ai:
+    provider:
+      anthropic: {}   # model comes from each request
+  policies:
+    auth:
+      # sk-ant-oat01-... tokens are sent as `Authorization: Bearer`, which is what WIF tokens need.
+      secretRef:
+        name: anthropic-wif-token
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: anthropic
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: llm
+  rules:
+    - backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: anthropic
+---
+# kagent side: a model config with no key, pointed at agentgateway.
+apiVersion: api.kagent.dev/v1alpha3
+kind: ModelConfig
+metadata:
+  name: claude-via-agentgateway
+  namespace: kagent
+spec:
+  provider: Anthropic
+  model: claude-haiku-4-5
+  stream: true
+  anthropic:
+    baseUrl: http://llm.agentgateway-system.svc.cluster.local:8080
