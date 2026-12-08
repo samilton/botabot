@@ -9,7 +9,10 @@
 # account, and a federation rule matching
 #   subject  system:serviceaccount:agentgateway-system:anthropic-wif
 #   audience https://api.anthropic.com)
-# and fill in the `anthropic-wif` ConfigMap below (see lab/cluster/README.md).
+# Its IDs go in the `anthropic-wif` ConfigMap, created from a file kept out of git
+# (lab/out/anthropic-wif.env, see lab/cluster/README.md):
+#   kubectl -n agentgateway-system create configmap anthropic-wif \
+#     --from-env-file=lab/out/anthropic-wif.env --dry-run=client -o yaml | kubectl apply -f -
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -44,18 +47,6 @@ subjects:
   - kind: ServiceAccount
     name: anthropic-wif
     namespace: agentgateway-system
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: anthropic-wif
-  namespace: agentgateway-system
-data:
-  # From the Claude Console (Settings -> Workload identity). None of these are secrets.
-  ANTHROPIC_ORGANIZATION_ID: "<organization-id>"
-  ANTHROPIC_FEDERATION_RULE_ID: "<federation-rule-id>"
-  ANTHROPIC_SERVICE_ACCOUNT_ID: "<service-account-id>"
-  ANTHROPIC_WORKSPACE_ID: "<workspace-id>"
 ---
 apiVersion: apps/v1
 kind: Deployment

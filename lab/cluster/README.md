@@ -11,7 +11,7 @@ agentgateway v1.8:
 | `coder.yaml` | A coding agent: Claude Code on the `claude-default` harness, in a gVisor sandbox (label `botabot.dev/kind=coding`). |
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |
 
-Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console first (below).
+Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
 
 ## Model access without a key (Anthropic WIF)
 
@@ -24,7 +24,21 @@ In the Claude Console, under Workload identity:
 3. **Rule:** subject `system:serviceaccount:agentgateway-system:anthropic-wif`, audience
    `https://api.anthropic.com`, targeting that service account.
 
-Put the organization, rule, service account and workspace IDs in the `anthropic-wif` ConfigMap.
+Put the organization, rule, service account and workspace IDs in `lab/out/anthropic-wif.env`
+(git-ignored; they aren't secrets, but they identify your Anthropic account) and load them before
+applying `anthropic-wif.yaml`:
+
+```sh
+cat > lab/out/anthropic-wif.env <<'EOF'
+ANTHROPIC_ORGANIZATION_ID=<organization id>
+ANTHROPIC_FEDERATION_RULE_ID=fdrl_...
+ANTHROPIC_SERVICE_ACCOUNT_ID=svac_...
+ANTHROPIC_WORKSPACE_ID=wrkspc_...
+EOF
+kubectl -n agentgateway-system create configmap anthropic-wif \
+  --from-env-file=lab/out/anthropic-wif.env --dry-run=client -o yaml | kubectl apply -f -
+```
+
 If the exchange fails, the Console's *Authentication events* tab says why (a subject typo shows
 up as `match_subject_prefix`).
 
