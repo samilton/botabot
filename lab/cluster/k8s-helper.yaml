@@ -18,12 +18,19 @@ spec:
         server:
           kind: RemoteMCPServer
           name: kagent-tool-server
+    # Shows the identity this agent's tool calls carry (lab/cluster/whoami-mcp.yaml).
+    - mcp:
+        server:
+          kind: RemoteMCPServer
+          name: whoami
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata:
   name: k8s-helper
   namespace: kagent
+  labels:
+    botabot.dev/kind: operations
 spec:
   template:
     ref:

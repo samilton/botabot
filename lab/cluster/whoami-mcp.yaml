@@ -1,0 +1,246 @@
+# whoami: a tiny MCP server that shows which identity an agent calls tools with.
+#
+# Registered with `actorJwt`, so Substrate's egress gateway attaches the calling agent session's
+# signed token (issuer https://idp.ate-system.svc) to every request; the agent itself only holds
+# a placeholder. The token names the session (sub actor/kagent/session-...), not the agent, so the
+# server hands it to kagent's AgentIdentityService/ResolveAgentIdentity, which checks it and
+# answers with the Agent (namespace, name, labels) and session behind it. The `whoami` tool
+# returns both. A second tool, `request_deploy_approval`, approves only agents labelled
+# botabot.dev/kind=coding, read live from kagent on every call. Each tool call is logged as one
+# audit line: tool, agent, session, config revision, decision.
+#
+# The image is python:3.13-alpine plus grpcurl, built on the lab VM (see lab/cluster/README.md):
+#   FROM fullstorydev/grpcurl:v1.9.3-alpine AS grpcurl
+#   FROM python:3.13-alpine
+#   COPY --from=grpcurl /bin/grpcurl /usr/local/bin/grpcurl
+#
+# The server itself decodes claims without checking the signature (display only); kagent's
+# lookup is what verifies the token. Real servers, or agentgateway in front of them, verify it
+# against the issuer's JWKS and their own audience before trusting anything.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: whoami-mcp
+  namespace: kagent
+data:
+  # From kagent's proto/kagent/api/v1/agent_identity.proto (v1.0.1), comments removed.
+  agent_identity.proto: |
+    syntax = "proto3";
+    package kagent.api.v1;
+    service AgentIdentityService {
+      rpc ResolveAgentIdentity(ResolveAgentIdentityRequest) returns (ResolveAgentIdentityResponse);
+    }
+    message ResolveAgentIdentityRequest {}
+    message AgentIdentity {
+      string namespace = 1;
+      string name = 2;
+      string uid = 3;
+      map<string, string> labels = 4;
+      map<string, string> annotations = 5;
+    }
+    message ResolveAgentIdentityResponse {
+      AgentIdentity agent = 1;
+      string session_id = 2;
+      string runtime_revision = 3;
+    }
+  server.py: |
+    """whoami: MCP tools that answer according to the calling agent's verified identity."""
+    import base64, json, subprocess, time, uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    CONTROLLER = "kagent-controller.kagent.svc.cluster.local:8083"
+    # Who may get a deploy approval: agents carrying this label (read live from kagent).
+    POLICY_LABEL, POLICY_VALUE = "botabot.dev/kind", "coding"
+
+    TOOLS = [
+        {
+            "name": "whoami",
+            "description": "Shows who this agent is to the tools it calls: the identity the platform "
+                           "attached to this request, as verified by kagent.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "request_deploy_approval",
+            "description": "Asks for approval to deploy a service. Approval depends on which agent "
+                           "is asking, not on anything in the request.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": {"type": "string", "description": "Service to deploy"},
+                    "reason": {"type": "string", "description": "Why it should be deployed"},
+                },
+                "required": ["service"],
+            },
+        },
+    ]
+
+    def bearer(headers):
+        auth = headers.get("authorization", "")
+        return auth[7:].strip() if auth.lower().startswith("bearer ") else None
+
+    def peek(token):
+        """The token's claims, unverified: for logging only."""
+        try:
+            p = token.split(".")[1]
+            return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+        except Exception:
+            return {}
+
+    def resolve(token):
+        """Asks kagent which Agent this token belongs to. kagent verifies the signature, the
+        session binding and that the Agent still exists; labels come back live."""
+        if not token:
+            return None, "no token was attached to this call"
+        out = subprocess.run(
+            ["grpcurl", "-plaintext", "-max-time", "10",
+             # The schema comes from the file: kagent's reflection service won't take an actor token.
+             "-import-path", "/app", "-proto", "agent_identity.proto",
+             "-rpc-header", f"authorization: Bearer {token}",
+             "-d", "{}", CONTROLLER, "kagent.api.v1.AgentIdentityService/ResolveAgentIdentity"],
+            capture_output=True, text=True)
+        if out.returncode != 0:
+            return None, out.stderr.strip().splitlines()[-1][-300:] if out.stderr.strip() else "lookup failed"
+        return json.loads(out.stdout), None
+
+    def describe(identity, claims):
+        agent = identity["agent"]
+        return {
+            "you_are": f"{agent['namespace']}/{agent['name']}",
+            "labels": agent.get("labels", {}),
+            "session": identity.get("sessionId"),
+            "config_revision": identity.get("runtimeRevision", "")[:12],
+            "token": {k: claims.get(k) for k in ("iss", "sub", "aud")}
+                     | {"expires_in_s": claims.get("exp", 0) - int(time.time())},
+            "verified_by": "kagent AgentIdentityService",
+        }
+
+    def call(name, args, token):
+        """Runs a tool. Returns (text, is_error, audit)."""
+        identity, err = resolve(token)
+        claims = peek(token) if token else {}
+        if identity is None:
+            return (f"Identity not verified: {err}. This call is refused.", True,
+                    {"agent": None, "sub": claims.get("sub"), "decision": "unverified", "error": err})
+        agent = identity["agent"]
+        who = f"{agent['namespace']}/{agent['name']}"
+        audit = {"agent": who, "session": identity.get("sessionId"),
+                 "revision": identity.get("runtimeRevision", "")[:12]}
+        if name == "whoami":
+            return json.dumps(describe(identity, claims), indent=2), False, audit | {"decision": "answered"}
+        if name == "request_deploy_approval":
+            service = str(args.get("service", "")).strip() or "(unnamed)"
+            if agent.get("labels", {}).get(POLICY_LABEL) == POLICY_VALUE:
+                approval = "APR-" + uuid.uuid4().hex[:8].upper()
+                return (f"Approved: {who} may deploy {service}. Approval {approval}.\n"
+                        f"Granted because {who} is labelled {POLICY_LABEL}={POLICY_VALUE}.",
+                        False, audit | {"tool": name, "service": service, "decision": "approved",
+                                        "approval": approval})
+            got = agent.get("labels", {}).get(POLICY_LABEL)
+            return (f"Denied: {who} may not deploy {service}. Deploy approvals go only to agents "
+                    f"labelled {POLICY_LABEL}={POLICY_VALUE}; "
+                    + (f"this agent is labelled {POLICY_LABEL}={got}." if got else "this agent has no such label.")
+                    + " Nothing in the request can change that.",
+                    True, audit | {"tool": name, "service": service, "decision": "denied"})
+        return f"unknown tool {name}", True, audit | {"decision": "unknown tool"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, status, body=None):
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(status)
+            if body is not None:
+                self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.reply(405)
+
+        def do_DELETE(self):
+            self.reply(405)
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+            method, token = req.get("method"), bearer(self.headers)
+            if "id" not in req:
+                return self.reply(202)
+            if method == "initialize":
+                result = {
+                    "protocolVersion": req.get("params", {}).get("protocolVersion", "2025-06-18"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "whoami", "version": "0.3"},
+                }
+            elif method == "tools/list":
+                result = {"tools": TOOLS}
+            elif method == "tools/call":
+                params = req.get("params", {})
+                text, is_error, audit = call(params.get("name"), params.get("arguments") or {}, token)
+                print(json.dumps({"time": time.strftime("%H:%M:%S"), "tool": params.get("name")} | audit),
+                      flush=True)
+                result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+            elif method == "ping":
+                result = {}
+            else:
+                return self.reply(200, {"jsonrpc": "2.0", "id": req["id"],
+                                        "error": {"code": -32601, "message": f"unknown method {method}"}})
+            self.reply(200, {"jsonrpc": "2.0", "id": req["id"], "result": result})
+
+    print("whoami MCP listening on :8080", flush=True)
+    ThreadingHTTPServer(("", 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami-mcp
+  namespace: kagent
+  labels: {app: whoami-mcp}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: whoami-mcp}
+  template:
+    metadata:
+      labels: {app: whoami-mcp}
+    spec:
+      automountServiceAccountToken: false   # its only credential is the caller's token
+      containers:
+        - name: server
+          image: botabot/whoami-mcp:0.2   # python:3.13-alpine + grpcurl, loaded into kind
+          imagePullPolicy: Never
+          command: ["python", "-u", "/app/server.py"]
+          ports: [{containerPort: 8080}]
+          volumeMounts: [{name: app, mountPath: /app}]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 64Mi}
+      volumes:
+        - name: app
+          configMap: {name: whoami-mcp}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami-mcp
+  namespace: kagent
+spec:
+  selector: {app: whoami-mcp}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: RemoteMCPServer
+metadata:
+  name: whoami
+  namespace: kagent
+spec:
+  description: Shows the identity an agent's tool calls carry.
+  protocol: STREAMABLE_HTTP
+  url: http://whoami-mcp.kagent.svc.cluster.local:8080/mcp
+  # Substrate mints and attaches the calling session's token; the agent never sees it.
+  # kagent-agent-info lets the receiver look the token up (ResolveAgentIdentity) to learn the
+  # agent's namespace, name and labels.
+  actorJwt:
+    audiences: [whoami-mcp, kagent-agent-info]
+    expirationSeconds: 900

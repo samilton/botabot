@@ -4,9 +4,10 @@
 # reached through an SSH tunnel. The VM stops itself every night.
 #
 #   lab/vm.sh create     # resource group, VM, nightly auto-shutdown, then installs Docker + tools
-#   lab/vm.sh ssh        # shell on the VM
-#   lab/vm.sh tunnel     # forward the lab's ports to localhost (see TUNNEL_PORTS)
-#   lab/vm.sh allow-ip   # re-open SSH for your current IP (after it changes)
+#   lab/vm.sh ssh        # shell on the VM (over Tailscale once it's on your tailnet)
+#   lab/vm.sh tailnet    # serve the lab's UIs and kagent on your tailnet (after `tailscale up`)
+#   lab/vm.sh tunnel     # without Tailscale: forward the lab's ports to localhost (TUNNEL_PORTS)
+#   lab/vm.sh allow-ip   # without Tailscale: re-open public SSH for your current IP
 #   lab/vm.sh start | stop | status
 #   lab/vm.sh destroy    # deletes the whole resource group
 #
@@ -26,12 +27,21 @@ ADMIN=${ADMIN:-botabot}
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/id_ed25519.pub}
 SHUTDOWN_UTC=${SHUTDOWN_UTC:-0400}     # 11pm US Eastern (standard time)
 TUNNEL_PORTS=${TUNNEL_PORTS:-"8080 8083"}  # agentgateway, kagent controller
+# The VM's name on your tailnet. When it answers, ssh goes there instead of the public IP.
+TAILNET_HOST=${TAILNET_HOST:-botabot-lab}
 
 az() { command az "$@" --subscription "$SUBSCRIPTION"; }
 say() { printf '\n\033[1;33m==> %s\033[0m\n' "$*"; }
 my_ip() { curl -fsS https://api.ipify.org; }
 vm_ip() { az vm show -d -g "$RG" -n "$VM" --query publicIps -o tsv; }
-ssh_vm() { ssh -o StrictHostKeyChecking=accept-new "$ADMIN@$(vm_ip)" "$@"; }
+vm_host() {
+  if command -v tailscale >/dev/null && tailscale ping -c 1 --timeout 3s "$TAILNET_HOST" >/dev/null 2>&1; then
+    echo "$TAILNET_HOST"
+  else
+    vm_ip
+  fi
+}
+ssh_vm() { ssh -o StrictHostKeyChecking=accept-new "$ADMIN@$(vm_host)" "$@"; }
 
 allow_ip() {
   local ip; ip=$(my_ip)
@@ -81,6 +91,38 @@ tunnel)
   ssh -N "${args[@]}" "$ADMIN@$(vm_ip)"
   ;;
 allow-ip) allow_ip ;;
+tailnet)
+  # Port-forwards as services on the VM (localhost only), published on the tailnet by
+  # `tailscale serve`: kagent through its agentgateway (8083), kagent UI (8080), and
+  # agentgateway's admin UI (15000). Nothing is opened to the internet.
+  ssh_vm 'bash -s' <<'REMOTE'
+set -euo pipefail
+pf() {  # name namespace target local:remote
+  sudo tee /etc/systemd/system/pf-$1.service >/dev/null <<UNIT
+[Unit]
+Description=kubectl port-forward $3 ($2) for the tailnet
+After=docker.service
+[Service]
+User=$USER
+Environment=KUBECONFIG=$HOME/.kube/config
+ExecStart=/usr/local/bin/kubectl -n $2 port-forward --address 127.0.0.1 $3 $4
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+pf kagent-controller agentgateway-system svc/kagent 18083:8083
+pf kagent-ui kagent svc/kagent-ui 18080:8080
+pf agentgateway-admin agentgateway-system deploy/llm 15001:15000
+sudo systemctl daemon-reload
+sudo systemctl enable --now pf-kagent-controller pf-kagent-ui pf-agentgateway-admin
+sudo tailscale serve --bg --http=8083 http://127.0.0.1:18083 >/dev/null
+sudo tailscale serve --bg --http=8080 http://127.0.0.1:18080 >/dev/null
+sudo tailscale serve --bg --http=15000 http://127.0.0.1:15001 >/dev/null
+sudo tailscale serve status
+REMOTE
+  ;;
 start) az vm start -g "$RG" -n "$VM" -o none && echo "started: $(vm_ip)" ;;
 stop) az vm deallocate -g "$RG" -n "$VM" -o none && echo "stopped (deallocated, compute not billed)" ;;
 status) az vm show -d -g "$RG" -n "$VM" --query "{power:powerState, ip:publicIps, size:hardwareProfile.vmSize}" -o table ;;

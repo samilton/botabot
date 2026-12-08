@@ -1,0 +1,58 @@
+# agentgateway in front of the kagent controller: A2A (/agents/...) and MCP (/mcp).
+#
+# This is where people reach kagent from outside the cluster (in the lab, over the tailnet:
+# the VM port-forwards this gateway, and `tailscale serve` publishes it as botabot-lab:8083).
+# Going through the gateway also means kagent sees cluster traffic rather than a loopback
+# port-forward, whose non-localhost Host header its MCP endpoint rejects.
+#
+# Next (step 3): require an Entra token here, with the Botabot.User role.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: kagent
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8083
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: kagent
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: kagent
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /agents/}
+        - path: {type: PathPrefix, value: /mcp}
+      backendRefs:
+        - name: kagent-controller
+          namespace: kagent
+          port: 8083
+      timeouts:
+        # Agent turns stream for minutes.
+        request: 0s
+---
+# Lets the route in agentgateway-system send traffic to the controller's Service in kagent.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-to-kagent-controller
+  namespace: kagent
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: agentgateway-system
+  to:
+    - group: ""
+      kind: Service
+      name: kagent-controller
