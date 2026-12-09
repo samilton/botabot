@@ -33,6 +33,8 @@ spec:
     - matches:
         - path: {type: PathPrefix, value: /agents/}
         - path: {type: PathPrefix, value: /mcp}
+        # Scheduled runs, over gRPC-Web (HTTP/1.1); kagent strips the /api prefix.
+        - path: {type: PathPrefix, value: /api/kagent.api.v1.ScheduledRunService/}
       backendRefs:
         - name: kagent-controller
           namespace: kagent

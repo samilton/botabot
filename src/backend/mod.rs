@@ -6,6 +6,7 @@
 //! is underneath.
 
 pub mod kagent;
+pub mod schedules;
 pub mod stream_json;
 
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,10 @@ pub struct SessionConfig {
     /// kagent: "namespace/agent-name"
     #[serde(default)]
     pub kagent_agent: String,
+    /// Sessions sharing this id are one conversation, each with its own agent. None: a
+    /// conversation of its own (and every session saved before conversations existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
 }
 
 /// Commands from the UI to a running session.
@@ -120,6 +125,8 @@ pub enum SessionEvent {
     },
     /// The backend learned or changed its resumable id.
     SessionId(String),
+    /// When the events that follow happened: only from history replay.
+    At(std::time::SystemTime),
     /// A prompt the person sent earlier: only from history replay (live prompts are added by the UI).
     UserPrompt(String),
     AssistantText(String),

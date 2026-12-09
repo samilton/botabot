@@ -1,7 +1,7 @@
 //! One managed agent session: its config, live transport, transcript and status.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use gpui::{Context, EventEmitter, ScrollHandle, Task};
 use serde_json::Value;
@@ -68,6 +68,8 @@ pub struct Session {
     pub config: SessionConfig,
     pub status: Status,
     pub transcript: Vec<Entry>,
+    /// When each transcript entry happened, parallel to `transcript` (merges conversations).
+    pub times: Vec<SystemTime>,
     pub pending: VecDeque<PermissionRequest>,
     pub model: Option<String>,
     pub cost_usd: f64,
@@ -87,6 +89,7 @@ impl Session {
             config,
             status: Status::Stopped,
             transcript: Vec::new(),
+            times: Vec::new(),
             pending: VecDeque::new(),
             model: None,
             cost_usd: 0.0,
@@ -110,11 +113,15 @@ impl Session {
                 .spawn(async move {
                     if config.backend == BackendKind::Kagent {
                         match backend::kagent::load_history(&config) {
-                            Ok(events) => (history::entries_from_events(events, 400), "kagent"),
-                            Err(e) => (vec![Entry::Notice(format!("Couldn't load earlier messages from kagent: {e:#}"))], ""),
+                            Ok(events) => (history::timed_entries_from_events(events, 400), "kagent"),
+                            Err(e) => (
+                                vec![(SystemTime::now(), Entry::Notice(format!("Couldn't load earlier messages from kagent: {e:#}")))],
+                                "",
+                            ),
                         }
                     } else {
-                        (history::load_transcript(&config.cwd, &id, 400), "disk")
+                        let entries = history::load_transcript(&config.cwd, &id, 400);
+                        (entries.into_iter().map(|e| (SystemTime::UNIX_EPOCH, e)).collect(), "disk")
                     }
                 })
                 .await;
@@ -123,12 +130,16 @@ impl Session {
             }
             let _ = this.update(cx, |s, cx| {
                 let count = entries.len();
-                let mut merged: Vec<Entry> = entries;
+                let last = entries.last().map(|(t, _)| *t).unwrap_or(SystemTime::UNIX_EPOCH);
+                let (mut times, mut merged): (Vec<SystemTime>, Vec<Entry>) = entries.into_iter().unzip();
                 if !source.is_empty() {
                     merged.push(Entry::Notice(format!("— {count} earlier messages loaded from {source} —")));
+                    times.push(last);
                 }
                 merged.append(&mut s.transcript);
+                times.append(&mut s.times);
                 s.transcript = merged;
+                s.times = times;
                 s.scroll.scroll_to_bottom();
                 cx.notify();
             });
@@ -190,6 +201,11 @@ impl Session {
         }
     }
 
+    /// Shows a note in the transcript (Botabot's own, not the agent's).
+    pub fn note(&mut self, text: String, cx: &mut Context<Self>) {
+        self.push(Entry::Notice(text), cx);
+    }
+
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = &self.commands {
             let _ = tx.try_send(SessionCommand::Interrupt);
@@ -215,6 +231,7 @@ impl Session {
 
     fn push(&mut self, entry: Entry, cx: &mut Context<Self>) {
         self.transcript.push(entry);
+        self.times.push(SystemTime::now());
         self.last_activity = Instant::now();
         self.unread = true;
         self.scroll.scroll_to_bottom();
@@ -234,6 +251,7 @@ impl Session {
             }
             SessionEvent::SessionId(id) => self.set_resume_id(id, cx),
             SessionEvent::UserPrompt(text) => self.push(Entry::User(text), cx),
+            SessionEvent::At(_) => {}
             SessionEvent::AssistantText(text) => self.push(Entry::Assistant(text), cx),
             SessionEvent::AssistantChunk(text) => match self.transcript.last_mut() {
                 Some(Entry::Assistant(reply)) => {
@@ -256,7 +274,10 @@ impl Session {
                 });
                 match slot {
                     Some(result) => *result = Some((is_error, text)),
-                    None if is_error => self.transcript.push(Entry::Error(text)),
+                    None if is_error => {
+                        self.transcript.push(Entry::Error(text));
+                        self.times.push(SystemTime::now());
+                    }
                     None => {}
                 }
                 self.scroll.scroll_to_bottom();
