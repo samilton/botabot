@@ -1,13 +1,19 @@
-//! The app's palettes, light and dark. Everything visual pulls from here, and Ely's widgets
-//! get palettes built from the same colors, so the two never drift apart.
+//! The app's palettes, light and dark. Everything visual pulls from here, and gpui-component's
+//! theme is laid over with the same colors, so the two never drift apart.
 //!
 //! The accessors (`theme::bg()` and friends) read the palette for the current mode. It lives
 //! in a thread-local because GPUI renders on one thread and the free helper functions that
 //! build elements have no `cx`; [`sync`] is the only writer, and it redraws every window.
 use std::cell::Cell;
 
-use ely_core::theme::{Mode, Palette, Theme};
 use gpui::{App, Global, Hsla, Rgba, Window, WindowAppearance, rgb, rgba};
+use gpui_component::{Theme, ThemeMode};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Light,
+    Dark,
+}
 use serde::{Deserialize, Serialize};
 
 /// What the user picked: follow the OS, or force one mode.
@@ -84,7 +90,7 @@ impl Colors {
         }
     }
 
-    /// Warm paper greys to sit with Ely's light palette. The clay is a step darker than in
+    /// Warm paper greys. The clay is a step darker than in
     /// dark mode so it holds up as text and under white labels.
     fn light() -> Self {
         Self {
@@ -118,30 +124,43 @@ impl Colors {
         }
     }
 
-    /// Ely's palette for `mode`, with the tokens its widgets read set to these colors.
-    fn ely_palette(&self, mode: Mode) -> Palette {
-        let mut p = match mode {
-            Mode::Light => Palette::light(false),
-            Mode::Dark => Palette::dark(false),
-        };
-        p.bg = self.bg.into();
-        // Ely fills inputs and cards with `surface`: keep them on the app's input color.
-        p.surface = self.input_bg.into();
-        p.sunken = self.input_bg.into();
-        p.hover = self.hover_bg.into();
-        p.active = self.selected_bg.into();
-        p.border = self.border.into();
-        p.border_strong = self.border.into();
-        p.fg = self.text.into();
-        p.fg_muted = self.text_muted.into();
-        p.fg_subtle = self.text_faint.into();
-        p.focus = self.accent.into();
-        p.selection = self.selection.into();
-        p.success = self.green.into();
-        p.warning = self.yellow.into();
-        p.danger = self.red.into();
-        p.info = self.blue.into();
-        p
+    /// Lays these colors over gpui-component's theme, on the tokens its components paint with.
+    fn apply(&self, t: &mut Theme) {
+        let c = |x: Rgba| -> Hsla { x.into() };
+        t.background = c(self.bg);
+        t.foreground = c(self.text);
+        t.border = c(self.border);
+        t.input = c(self.border);
+        t.ring = c(self.accent);
+        t.caret = c(self.accent);
+        t.selection = c(self.selection);
+        t.muted = c(self.tool_bg);
+        t.muted_foreground = c(self.text_muted);
+        t.accent = c(self.hover_bg);
+        t.accent_foreground = c(self.text);
+        t.primary = c(self.accent);
+        t.primary_hover = c(self.accent_hover);
+        t.primary_active = c(self.accent_hover);
+        t.primary_foreground = c(self.on_accent);
+        t.secondary = c(self.panel_bg);
+        t.secondary_hover = c(self.hover_bg);
+        t.secondary_active = c(self.selected_bg);
+        t.secondary_foreground = c(self.text);
+        t.popover = c(self.panel_bg);
+        t.popover_foreground = c(self.text);
+        t.list_hover = c(self.hover_bg);
+        t.list_active = c(self.selected_bg);
+        t.link = c(self.accent);
+        t.link_hover = c(self.accent_hover);
+        t.sidebar = c(self.sidebar_bg);
+        t.sidebar_foreground = c(self.text);
+        t.sidebar_border = c(self.border);
+        t.sidebar_accent = c(self.selected_bg);
+        t.sidebar_accent_foreground = c(self.text);
+        t.success = c(self.green);
+        t.warning = c(self.yellow);
+        t.danger = c(self.red);
+        t.info = c(self.blue);
     }
 }
 
@@ -165,12 +184,9 @@ accessors!(
     accent, accent_hover, on_accent, green, yellow, red, blue, user_bubble, tool_bg,
 );
 
-/// Gives Ely both palettes and loads the saved appearance. Call once, after `ely_core::init`;
-/// the first [`sync`] sets the mode.
+/// Loads the saved appearance. Call once, after `gpui_component::init`; the first [`sync`]
+/// sets the mode.
 pub fn install(cx: &mut App) {
-    for mode in [Mode::Light, Mode::Dark] {
-        Theme::set_palette(mode, Some(Colors::for_mode(mode).ely_palette(mode)), cx);
-    }
     cx.set_global(AppearanceSetting(crate::store::load_settings().appearance));
 }
 
@@ -188,7 +204,7 @@ pub fn set_appearance(appearance: Appearance, window: &Window, cx: &mut App) {
 }
 
 /// Applies the mode that the setting and `window`'s OS appearance call for, to the app and to
-/// Ely, and redraws. Call at startup and whenever the OS appearance changes.
+/// gpui-component, and redraws. Call at startup and whenever the OS appearance changes.
 pub fn sync(window: &Window, cx: &mut App) {
     let mode = match appearance(cx) {
         Appearance::Light => Mode::Light,
@@ -204,8 +220,9 @@ pub fn sync(window: &Window, cx: &mut App) {
     log::info!("appearance: {:?} -> {mode:?}", appearance(cx));
     MODE.with(|m| m.set(Some(mode)));
     CURRENT.with(|c| c.set(Colors::for_mode(mode)));
-    // At once, not faded: the app's own colors switch in one frame, so Ely's should too.
-    Theme::set_mode_now(mode, cx);
+    let colors = Colors::for_mode(mode);
+    Theme::change(if mode == Mode::Dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    Theme::update(cx, |t| colors.apply(t));
     cx.refresh_windows();
 }
 

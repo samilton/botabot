@@ -2,15 +2,14 @@
 
 use std::cell::RefCell;
 
-use ely_core::buttons::SegmentedControl;
-use ely_core::forms::{Input, TextInput};
-use ely_editor::{Setting, SettingValue, SettingsEditor};
+use gpui_component::Root;
+use gpui_component::input::{Input, InputState};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FontWeight, SharedString, TitlebarOptions,
     Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
 
-use crate::fleet::{Kind, button};
+use crate::fleet::{Kind, button, chip};
 use crate::theme::{self, Appearance};
 use crate::{auth, server, store};
 
@@ -37,7 +36,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 thread_local! {
-    static WINDOW: RefCell<Option<WindowHandle<SettingsView>>> = const { RefCell::new(None) };
+    static WINDOW: RefCell<Option<WindowHandle<Root>>> = const { RefCell::new(None) };
 }
 
 /// Brings the Settings window forward, opening it if needed.
@@ -48,22 +47,25 @@ pub fn open(cx: &mut App) {
         }
     }
     let bounds = Bounds::centered(None, size(px(720.), px(480.)), cx);
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Settings".into()), ..Default::default() }),
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    cx.observe_window_appearance(window, |_, window, cx| theme::sync(window, cx)).detach();
-                    SettingsView::new(window, cx)
-                })
-            },
-        )
-        .expect("failed to open the Settings window");
-    WINDOW.with(|w| *w.borrow_mut() = Some(handle));
+    let opening = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Settings".into()), ..Default::default() }),
+            ..Default::default()
+        },
+        |window, cx| {
+            let view = cx.new(|cx| {
+                cx.observe_window_appearance(window, |_, window, cx| theme::sync(window, cx)).detach();
+                SettingsView::new(window, cx)
+            });
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    );
+    cx.spawn(async move |_| match opening.await {
+        Ok(handle) => WINDOW.with(|w| *w.borrow_mut() = Some(handle)),
+        Err(e) => log::error!("couldn't open the Settings window: {e:#}"),
+    })
+    .detach();
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -81,8 +83,7 @@ enum ServerStatus {
 
 pub struct SettingsView {
     tab: Tab,
-    section: usize,
-    server_url: Entity<TextInput>,
+    server_url: Entity<InputState>,
     status: ServerStatus,
 }
 
@@ -90,13 +91,13 @@ impl SettingsView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = store::load_settings().server_url;
         let server_url = cx.new(|cx| {
-            let mut input = TextInput::new(window, cx).placeholder("https://botabot.example.org");
+            let mut input = InputState::new(window, cx).placeholder("https://botabot.example.org");
             if let Some(url) = &saved {
-                input.set_text(url.clone(), cx);
+                input.set_value(url.clone(), window, cx);
             }
             input
         });
-        let mut this = Self { tab: Tab::General, section: 0, server_url, status: ServerStatus::NotSignedIn };
+        let mut this = Self { tab: Tab::General, server_url, status: ServerStatus::NotSignedIn };
         if let (Some(url), Some(_)) = (saved, auth::account()) {
             this.refresh(url, cx);
         }
@@ -121,7 +122,7 @@ impl SettingsView {
 
     /// Discovery, then the browser sign-in, then `/me`.
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let url = server::normalize_url(self.server_url.read(cx).text());
+        let url = server::normalize_url(&self.server_url.read(cx).value());
         if url.is_empty() {
             self.status = ServerStatus::Failed("Enter the server's URL".into());
             cx.notify();
@@ -179,31 +180,19 @@ impl SettingsView {
     }
 
     fn render_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let appearance = Setting {
-            key: "appearance".into(),
-            title: "Appearance".into(),
-            description: "Follow the system, or always use light or dark.".into(),
-            value: choice(appearance_key(theme::appearance(cx))),
-            default: choice(appearance_key(Appearance::System)),
-        };
-        let this = cx.entity().downgrade();
-        SettingsEditor::new("settings", [("General", vec![appearance])])
-            .section(self.section)
-            .on_section(move |ix, _, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.section = ix;
-                    cx.notify();
-                });
-            })
-            .on_change(|key, value, window, cx| {
-                if let ("appearance", SettingValue::Choice { value, .. }) = (key.as_ref(), value) {
-                    let a = [Appearance::System, Appearance::Light, Appearance::Dark]
-                        .into_iter()
-                        .find(|a| appearance_key(*a) == value)
-                        .unwrap_or_default();
-                    theme::set_appearance(a, window, cx);
-                }
-            })
+        let current = theme::appearance(cx);
+        let choices = [Appearance::System, Appearance::Light, Appearance::Dark].into_iter().map(|a| {
+            chip(SharedString::from(format!("appearance-{}", a.label())), a.label(), a == current)
+                .on_click(move |_, window, cx| theme::set_appearance(a, window, cx))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_w(px(520.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
+            .child(div().text_xs().text_color(theme::text_muted()).child("Follow the system, or always use light or dark."))
+            .child(div().pt_2().flex().gap_2().children(choices))
     }
 
     fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -270,30 +259,16 @@ impl SettingsView {
     }
 }
 
-fn appearance_key(a: Appearance) -> SharedString {
-    a.label().to_lowercase().into()
-}
-
-fn choice(value: SharedString) -> SettingValue {
-    SettingValue::Choice {
-        value,
-        choices: [Appearance::System, Appearance::Light, Appearance::Dark].map(appearance_key).to_vec(),
-    }
-}
-
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let tabs = SegmentedControl::new("settings-tab", if self.tab == Tab::General { "general" } else { "server" })
-            .segment("general", "General", None)
-            .segment("server", "Server", None)
-            .on_change(move |key, _, cx| {
-                let tab = if key.as_ref() == "server" { Tab::Server } else { Tab::General };
-                let _ = this.update(cx, |this, cx| {
+        let tabs = [(Tab::General, "General"), (Tab::Server, "Server")].into_iter().map(|(tab, label)| {
+            chip(SharedString::from(format!("tab-{label}")), label, self.tab == tab).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
                     this.tab = tab;
                     cx.notify();
-                });
-            });
+                },
+            ))
+        }).collect::<Vec<_>>();
         let page: AnyElement = match self.tab {
             Tab::General => self.render_general(cx).into_any_element(),
             Tab::Server => self.render_server(cx).into_any_element(),
@@ -307,7 +282,7 @@ impl Render for SettingsView {
             .bg(theme::bg())
             .text_color(theme::text())
             .text_sm()
-            .child(div().flex().child(tabs))
+            .child(div().flex().gap_2().children(tabs))
             .child(div().flex_1().min_h(px(0.)).child(page))
     }
 }

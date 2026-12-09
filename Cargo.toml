@@ -11,13 +11,12 @@ description = "A GPUI desktop app for managing a fleet of Claude Code sessions"
 license = "Apache-2.0"
 
 [dependencies]
-# GPUI via the gpui-pre fork, pinned to the version ely-core is built against.
-gpui = { package = "gpui-pre", version = "=0.3.10" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
-ely-core = { version = "0.2", features = ["platform"] }
-ely-chat = "0.1"   # StreamingMarkdown for assistant replies
-ely-agent = "0.1"  # ToolCallCard for tool calls
-ely-editor = "0.1" # SettingsEditor for the Settings window
+# GPUI via the gpui-pre fork, pinned to the version gpui-component is built against.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11"] }
+# UI components (Longbridge's GPUI Kit): selectable markdown, inputs, theme.
+gpui-component = "=0.13.0"
+gpui-kit-assets = "=0.13.0" # its icons
 anyhow = "1"
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }
