@@ -93,8 +93,10 @@ tunnel)
 allow-ip) allow_ip ;;
 tailnet)
   # Port-forwards as services on the VM (localhost only), published on the tailnet by
-  # `tailscale serve`: kagent through its agentgateway (8083), kagent UI (8080), and
-  # agentgateway's admin UI (15000). Nothing is opened to the internet.
+  # `tailscale serve`: kagent through its agentgateway (8083, Entra sign-in required) and
+  # agentgateway's admin UI (15000). Nothing is opened to the internet. The kagent web UI
+  # isn't published: it can't reach the controller until it has its own sign-in
+  # (lab/cluster/kagent-auth.yaml).
   ssh_vm 'bash -s' <<'REMOTE'
 set -euo pipefail
 pf() {  # name namespace target local:remote
@@ -113,12 +115,12 @@ WantedBy=multi-user.target
 UNIT
 }
 pf kagent-controller agentgateway-system svc/kagent 18083:8083
-pf kagent-ui kagent svc/kagent-ui 18080:8080
 pf agentgateway-admin agentgateway-system deploy/llm 15001:15000
 sudo systemctl daemon-reload
-sudo systemctl enable --now pf-kagent-controller pf-kagent-ui pf-agentgateway-admin
+sudo systemctl disable --now pf-kagent-ui 2>/dev/null || true
+sudo systemctl enable --now pf-kagent-controller pf-agentgateway-admin
 sudo tailscale serve --bg --http=8083 http://127.0.0.1:18083 >/dev/null
-sudo tailscale serve --bg --http=8080 http://127.0.0.1:18080 >/dev/null
+sudo tailscale serve --http=8080 off 2>/dev/null || true
 sudo tailscale serve --bg --http=15000 http://127.0.0.1:15001 >/dev/null
 sudo tailscale serve status
 REMOTE
