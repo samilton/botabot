@@ -143,10 +143,53 @@ pub struct Hint {
     pub agent: Option<String>,
 }
 
-/// The commands that match what's typed so far (`/`, `/cl`, `@coder /`), for these members.
-pub fn hints(line: &str, members: &[String]) -> Vec<Hint> {
+/// What fits what's typed so far, for these members (namespace/name) when kagent offers the
+/// `available` agents:
+/// - `@`, `@co`: agents to talk to; ones not in the conversation yet are added when picked.
+/// - `/add `, `/add k8`: agents to bring in.
+/// - `/`, `/cl`, `@coder /`: commands.
+pub fn hints(line: &str, members: &[String], available: &[String]) -> Vec<Hint> {
     let short = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
-    let mut rest = line.trim_start();
+    let line = line.trim_start();
+    let outsiders = || available.iter().filter(|a| !members.contains(a));
+    let fits = |agent: &str, typed: &str| {
+        let typed = typed.to_lowercase();
+        short(agent).to_lowercase().starts_with(&typed) || agent.to_lowercase().starts_with(&typed)
+    };
+    if let Some(typed) = line.strip_prefix('@')
+        && !typed.contains(char::is_whitespace)
+    {
+        let mut out: Vec<Hint> = members
+            .iter()
+            .filter(|m| fits(m, typed))
+            .map(|m| Hint {
+                insert: format!("@{} ", short(m)),
+                usage: format!("@{}", short(m)),
+                description: format!("Talk to {m}"),
+                agent: None,
+            })
+            .collect();
+        out.extend(outsiders().filter(|a| fits(a, typed)).map(|a| Hint {
+            insert: format!("/add {a}"),
+            usage: format!("@{}", short(a)),
+            description: format!("Bring {a} into this conversation"),
+            agent: Some("add".into()),
+        }));
+        return out;
+    }
+    if let Some(typed) = line.strip_prefix("/add ") {
+        let typed = typed.trim();
+        return outsiders()
+            .filter(|a| fits(a, typed))
+            .map(|a| Hint {
+                insert: format!("/add {a}"),
+                usage: a.clone(),
+                description: "Bring into this conversation".into(),
+                agent: None,
+            })
+            .collect();
+    }
+    let mut rest = line;
     let mut prefix = String::new();
     let mut only = None;
     if let Some(after) = rest.strip_prefix('@') {
@@ -205,10 +248,22 @@ mod tests {
         assert_eq!(parse("/add kagent/k8s-helper", &m, 0), Parsed::Add("kagent/k8s-helper".into()));
         assert_eq!(parse("/nope", &m, 0), Parsed::Unknown("nope".into()));
         assert_eq!(parse("@coder /schedule check CI", &m, 1), Parsed::Schedule { to: Some(0), prompt: "check CI".into() });
-        let h = hints("/", &m);
+        let none: [String; 0] = [];
+        let h = hints("/", &m, &none);
         assert!(h.iter().any(|h| h.usage == "/clone <org>/<repo>" && h.agent.as_deref() == Some("coder")));
         assert!(h.iter().any(|h| h.usage.starts_with("/kubectx")));
-        assert_eq!(hints("@coder /k", &m).len(), 0);
-        assert_eq!(hints("/clone x", &m).len(), 0);
+        assert_eq!(hints("@coder /k", &m, &none).len(), 0);
+        assert_eq!(hints("/clone x", &m, &none).len(), 0);
+
+        // Agents: members to talk to, others to bring in.
+        let all = vec!["kagent/coder".to_owned(), "kagent/k8s-helper".to_owned(), "kagent/whoami".to_owned()];
+        let one = vec!["kagent/coder".to_owned()];
+        let at: Vec<String> = hints("@", &one, &all).into_iter().map(|h| h.insert).collect();
+        assert_eq!(at, ["@coder ", "/add kagent/k8s-helper", "/add kagent/whoami"]);
+        assert_eq!(hints("@K8", &one, &all)[0].insert, "/add kagent/k8s-helper");
+        assert!(hints("@coder hi", &one, &all).is_empty());
+        let add: Vec<String> = hints("/add who", &one, &all).into_iter().map(|h| h.insert).collect();
+        assert_eq!(add, ["/add kagent/whoami"]);
+        assert_eq!(hints("/add ", &one, &all).len(), 2);
     }
 }

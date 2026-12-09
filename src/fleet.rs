@@ -146,8 +146,21 @@ impl Fleet {
         let mut subs = vec![cx.subscribe_in(&prompt, window, |this, _, e: &InputEvent, window, cx| {
             match e {
                 InputEvent::PressEnter { shift: false, .. } => this.send_prompt(window, cx),
-                // The command hints follow what's typed.
-                InputEvent::Change => cx.notify(),
+                // The hints follow what's typed; agent suggestions need kagent's agent list.
+                InputEvent::Change => {
+                    let typed = this.prompt.read(cx).value().trim_start().to_owned();
+                    let wants_agents = typed.starts_with('@') || typed.starts_with("/add ");
+                    // Never asked yet, or the last try failed (refresh_agents waits for typing to pause).
+                    let stale = match this.form.agents {
+                        AgentList::Loading => this._agents_task.is_none(),
+                        AgentList::Failed(_) => true,
+                        AgentList::Loaded(_) => false,
+                    };
+                    if wants_agents && stale {
+                        this.refresh_agents(cx);
+                    }
+                    cx.notify()
+                }
                 _ => {}
             }
         })];
@@ -590,6 +603,26 @@ impl Fleet {
                 if c.backend == BackendKind::Kagent { c.kagent_agent.clone() } else { c.name.clone() }
             })
             .collect()
+    }
+
+    /// Suggestions for what's typed in the composer: agents after `@` or `/add `, else commands.
+    fn hints(&self, cx: &App) -> Vec<commands::Hint> {
+        let Some(sel) = self.selected else { return Vec::new() };
+        let group = self.members(sel, cx);
+        let names = self.member_names(&group, cx);
+        let typed = self.prompt.read(cx).value().to_string();
+        let available: &[String] = match &self.form.agents {
+            AgentList::Loaded(list) if self.sessions[sel].read(cx).config.backend == BackendKind::Kagent => list,
+            _ => &[],
+        };
+        commands::hints(&typed, &names, available)
+    }
+
+    /// Tab takes the first suggestion.
+    fn accept_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(first) = self.hints(cx).into_iter().next() else { return false };
+        self.prompt.update(cx, |p, cx| p.set_value(first.insert, window, cx));
+        true
     }
 
     /// Brings `agent` into the selected session's conversation, as a new kagent session.
@@ -1405,8 +1438,7 @@ impl Fleet {
         let empty = entries.is_empty();
         let chips: Vec<(usize, String, Status)> =
             group.iter().zip(&shorts).map(|(&i, short)| (i, short.clone(), self.sessions[i].read(cx).status)).collect();
-        let typed = self.prompt.read(cx).value().to_string();
-        let hints = commands::hints(&typed, &names);
+        let hints = self.hints(cx);
         let s = session.read(cx);
         let kagent = s.config.backend == BackendKind::Kagent;
         let running = s.is_running();
@@ -1640,7 +1672,17 @@ impl Fleet {
             .flex()
             .gap_2()
             .items_center()
-            .child(div().flex_1().child(Textarea::new(&self.prompt)))
+            .child(
+                div()
+                    .flex_1()
+                    .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                        let k = &e.keystroke;
+                        if k.key == "tab" && !k.modifiers.modified() && this.accept_hint(window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Textarea::new(&self.prompt)),
+            )
             .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_prompt(window, cx))));
 
         div()
