@@ -130,7 +130,7 @@ nix run --impure github:nix-community/nixGL#nixVulkanIntel  -- ./result/bin/bota
 
 or just `cargo build --release` against your system libraries. On NixOS it works as-is.
 
-**Windows status:** the mingw cross-build below predates the move to `gpui-pre` (for Ely) and may need
+**Windows status:** the mingw cross-build below predates the move to `gpui-pre` (now 0.3.16, for gpui-component) and may need
 rework, since gpui-pre moved Windows support into `gpui-pre-windows`. Release `.exe`s are built natively on
 GitHub's Windows runners instead. Under gpui 0.2, the cross-built `.exe` linked and started. Under Wine it creates a D3D11.1
 device, then stops at "Error creating DirectWriteTextSystem", a Wine DirectWrite limitation.

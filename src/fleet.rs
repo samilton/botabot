@@ -11,17 +11,12 @@ use gpui::{
 use crate::backend::{BackendKind, PermissionMode, SessionConfig};
 use crate::session::{Entry, Session, Status, truncate};
 use crate::history::{self, PastSession};
-use ely_agent::ToolCallCard;
-use ely_chat::{StepState, StreamingMarkdown};
-use ely_core::buttons::CopyButton;
-use ely_core::forms::{Input, InputEvent, TextInput};
-use ely_core::typography::SelectableText;
+use gpui_component::clipboard::Clipboard;
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::text::TextView;
 use crate::{auth, store, theme};
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
-
-/// Key context around the session prompt, so Enter sends there instead of adding a line.
-const PROMPT_CONTEXT: &str = "BotabotPrompt";
 
 /// The platform's primary modifier on `key`: cmd on macOS, ctrl elsewhere.
 macro_rules! secondary {
@@ -32,9 +27,6 @@ macro_rules! secondary {
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        // Ely's multi-line input inserts a newline on Enter; in the prompt, Enter sends and
-        // Shift-Enter (Ely's own binding) adds a line.
-        KeyBinding::new("enter", ely_core::forms::Submit, Some("BotabotPrompt > ElyInput")),
         KeyBinding::new(secondary!("n"), NewSession, None),
         KeyBinding::new("alt-down", NextSession, None),
         KeyBinding::new("alt-up", PrevSession, None),
@@ -48,12 +40,12 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 struct NewSessionForm {
-    name: Entity<TextInput>,
-    cwd: Entity<TextInput>,
-    model: Entity<TextInput>,
-    kagent_url: Entity<TextInput>,
-    kagent_agent: Entity<TextInput>,
-    first_prompt: Entity<TextInput>,
+    name: Entity<InputState>,
+    cwd: Entity<InputState>,
+    model: Entity<InputState>,
+    kagent_url: Entity<InputState>,
+    kagent_agent: Entity<InputState>,
+    first_prompt: Entity<TextareaState>,
     backend: BackendKind,
     mode: PermissionMode,
     error: Option<String>,
@@ -83,7 +75,7 @@ pub struct Fleet {
     sessions: Vec<Entity<Session>>,
     selected: Option<usize>,
     composing: bool,
-    prompt: Entity<TextInput>,
+    prompt: Entity<TextareaState>,
     form: NewSessionForm,
     focus: FocusHandle,
     /// Claude Code sessions previously run in the composer's working directory.
@@ -112,12 +104,13 @@ impl Focusable for Fleet {
 impl Fleet {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .multi_line(1, 10)
+            TextareaState::new(window, cx)
+                .auto_grow(1, 10)
+                .submit_on_enter(true)
                 .placeholder("Message this session…  (Enter to send, Shift-Enter for a new line)")
         });
         let mk = |ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| TextInput::new(window, cx).placeholder(ph))
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph))
         };
         let form = NewSessionForm {
             name: mk("e.g. api-refactor", window, cx),
@@ -126,8 +119,8 @@ impl Fleet {
             kagent_url: mk("http://127.0.0.1:8083", window, cx),
             kagent_agent: mk("namespace/name (kubectl get agents -A)", window, cx),
             first_prompt: cx.new(|cx| {
-                TextInput::new(window, cx)
-                    .multi_line(3, 10)
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 10)
                     .placeholder("Optional first prompt  (⌘/Ctrl-Enter to start)")
             }),
             backend: BackendKind::ClaudeCli,
@@ -137,29 +130,36 @@ impl Fleet {
             picked: Vec::new(),
         };
         if let Ok(cwd) = std::env::current_dir() {
-            form.cwd.update(cx, |i, cx| i.set_text(cwd.display().to_string(), cx));
+            form.cwd.update(cx, |i, cx| i.set_value(cwd.display().to_string(), window, cx));
         }
 
-        let mut subs = vec![cx.subscribe(&prompt, |this, _, e: &InputEvent, cx| {
-            if *e == InputEvent::Submit {
-                this.send_prompt(cx)
+        // Enter sends; Shift-Enter adds a line.
+        let mut subs = vec![cx.subscribe_in(&prompt, window, |this, _, e: &InputEvent, window, cx| {
+            if matches!(e, InputEvent::PressEnter { shift: false, .. }) {
+                this.send_prompt(window, cx)
             }
         })];
-        for input in [&form.name, &form.cwd, &form.model, &form.kagent_url, &form.kagent_agent, &form.first_prompt] {
+        // In the form, Enter in a one-line field starts the session; in the first prompt, ⌘/Ctrl-Enter.
+        for input in [&form.name, &form.cwd, &form.model, &form.kagent_url, &form.kagent_agent] {
             subs.push(cx.subscribe_in(input, window, |this, _, e: &InputEvent, window, cx| {
-                if *e == InputEvent::Submit {
+                if matches!(e, InputEvent::PressEnter { .. }) {
                     this.create_session(window, cx)
                 }
             }));
         }
+        subs.push(cx.subscribe_in(&form.first_prompt, window, |this, _, e: &InputEvent, window, cx| {
+            if matches!(e, InputEvent::PressEnter { secondary: true, .. }) {
+                this.create_session(window, cx)
+            }
+        }));
 
         subs.push(cx.subscribe(&form.kagent_url, |this, _, e: &InputEvent, cx| {
-            if *e == InputEvent::Changed {
+            if matches!(e, InputEvent::Change) {
                 this.refresh_agents(cx)
             }
         }));
         subs.push(cx.subscribe(&form.cwd, |this, _, e: &InputEvent, cx| {
-            if *e == InputEvent::Changed {
+            if matches!(e, InputEvent::Change) {
                 this.refresh_past(cx)
             }
         }));
@@ -202,7 +202,7 @@ impl Fleet {
         // Start the form on the kagent controller used last, so it needn't be retyped.
         if let Some(url) = saved.iter().rev().map(|c| c.kagent_url.trim()).find(|u| !u.is_empty()) {
             let url = url.to_owned();
-            fleet.form.kagent_url.update(cx, |i, cx| i.set_text(url, cx));
+            fleet.form.kagent_url.update(cx, |i, cx| i.set_value(url, window, cx));
         }
         for config in saved {
             fleet.add_session(config, cx);
@@ -227,7 +227,7 @@ impl Fleet {
 
     /// Rescan ~/.claude/projects for the composer's folder (debounced; typing restarts it).
     fn refresh_past(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.form.cwd.read(cx).text().trim().to_owned();
+        let cwd = self.form.cwd.read(cx).value().trim().to_owned();
         self.past_loading = true;
         self._past_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -244,7 +244,7 @@ impl Fleet {
     /// Asks the kagent controller which agents it has (after a pause, so typing a URL
     /// doesn't fire a request per key).
     fn refresh_agents(&mut self, cx: &mut Context<Self>) {
-        let url = self.form.kagent_url.read(cx).text().trim().to_owned();
+        let url = self.form.kagent_url.read(cx).value().trim().to_owned();
         self.form.agents = AgentList::Loading;
         self._agents_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(400)).await;
@@ -280,7 +280,7 @@ impl Fleet {
                 return;
             }
         };
-        let url = self.form.kagent_url.read(cx).text().trim().to_owned();
+        let url = self.form.kagent_url.read(cx).value().trim().to_owned();
         self.kagent_past = KagentPast::Loading;
         self._kagent_past_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -311,7 +311,7 @@ impl Fleet {
             return;
         }
         let f = &self.form;
-        let text = |e: &Entity<TextInput>, cx: &App| e.read(cx).text().trim().to_owned();
+        let text = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let config = SessionConfig {
             name: truncate(&past.title, 40),
             backend: BackendKind::Kagent,
@@ -378,16 +378,42 @@ impl Fleet {
                         .gap_6()
                         .py_0p5()
                         .child(*what)
-                        .child(ely_core::typography::KbdCombo::new(keys))
+                        .child(div().px_1p5().rounded_sm().border_1().border_color(theme::border()).text_xs().font_family(theme::mono()).child(key_label(keys)))
                 }))
         });
-        ely_core::overlays::Dialog::new("shortcuts", "Keyboard shortcuts", move |_, cx| {
-            let _ = this.update(cx, |this, cx| {
-                this.shortcuts_open = false;
-                cx.notify();
-            });
-        })
-        .child(div().min_w(px(360.)).flex().flex_col().gap_4().children(groups))
+        // A centered panel over a dimmed backdrop; clicking the backdrop or ⌘/ closes it.
+        div()
+            .id("shortcuts-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::hsla(0., 0., 0., 0.4))
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.shortcuts_open = false;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .id("shortcuts")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .min_w(px(380.))
+                    .p_5()
+                    .rounded_lg()
+                    .bg(theme::panel_bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_sm()
+                    .text_color(theme::text())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Keyboard shortcuts"))
+                    .children(groups),
+            )
     }
 
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -436,19 +462,19 @@ impl Fleet {
             })
     }
 
-    fn browse_cwd(&mut self, cx: &mut Context<Self>) {
+    fn browse_cwd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Choose working directory".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let picked = rx.await;
-            let _ = this.update(cx, |this, cx| match picked {
+            let _ = this.update_in(cx, |this, window, cx| match picked {
                 Ok(Ok(Some(paths))) => {
                     if let Some(dir) = paths.into_iter().next() {
-                        this.form.cwd.update(cx, |i, cx| i.set_text(dir.display().to_string(), cx));
+                        this.form.cwd.update(cx, |i, cx| i.set_value(dir.display().to_string(), window, cx));
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -474,7 +500,7 @@ impl Fleet {
             return;
         }
         let f = &self.form;
-        let text = |e: &Entity<TextInput>, cx: &App| e.read(cx).text().trim().to_owned();
+        let text = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let backend = if f.backend == BackendKind::Kagent { BackendKind::ClaudeCli } else { f.backend };
         let config = SessionConfig {
             name: truncate(&past.title, 40),
@@ -527,7 +553,7 @@ impl Fleet {
 
     fn create_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let f = &self.form;
-        let text = |e: &Entity<TextInput>, cx: &App| e.read(cx).text().trim().to_owned();
+        let text = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let mut name = text(&f.name, cx);
         if name.is_empty() {
             name = format!("session-{}", self.sessions.len() + 1);
@@ -568,7 +594,7 @@ impl Fleet {
         } else {
             configs.push(base);
         }
-        let first = text(&f.first_prompt, cx);
+        let first = f.first_prompt.read(cx).value().trim().to_owned();
         for config in configs {
             let session = self.add_session(config, cx);
             session.update(cx, |s, cx| {
@@ -578,9 +604,8 @@ impl Fleet {
                 }
             });
         }
-        for input in [&self.form.name, &self.form.first_prompt] {
-            input.update(cx, |i, cx| i.set_text("", cx));
-        }
+        self.form.name.update(cx, |i, cx| i.set_value("", window, cx));
+        self.form.first_prompt.update(cx, |i, cx| i.set_value("", window, cx));
         self.save(cx);
         self.select(self.sessions.len() - 1, window, cx);
     }
@@ -598,14 +623,14 @@ impl Fleet {
         }
     }
 
-    fn send_prompt(&mut self, cx: &mut Context<Self>) {
-        let text = self.prompt.read(cx).text().trim().to_owned();
+    fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.prompt.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
         }
         let Some(session) = self.current().cloned() else { return };
         session.update(cx, |s, cx| s.send_prompt(text, cx));
-        self.prompt.update(cx, |i, cx| i.set_text("", cx));
+        self.prompt.update(cx, |i, cx| i.set_value("", window, cx));
     }
 
     fn on_new(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
@@ -671,7 +696,7 @@ pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, k
         .child(label.into())
 }
 
-fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<gpui::Div> {
+pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<gpui::Div> {
     div()
         .id(id.into())
         .px_3()
@@ -714,7 +739,7 @@ fn ago(d: Duration) -> String {
     }
 }
 
-fn field(label: &'static str, input: &Entity<TextInput>) -> gpui::Div {
+fn field(label: &'static str, input: &Entity<InputState>) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -928,7 +953,7 @@ impl Fleet {
                                         .child(div().flex_1().min_w(px(0.)).child(f.cwd.clone()))
                                         .child(
                                             button("browse", "Browse…", Kind::Ghost)
-                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browse_cwd(cx))),
+                                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.browse_cwd(window, cx))),
                                         ),
                                 ),
                         )
@@ -947,7 +972,14 @@ impl Fleet {
                             .child(self.render_agent_picker(cx))
                             .child(self.render_kagent_past(cx))
                     })
-                    .child(field("First prompt", &f.first_prompt))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(theme::text_muted()).child("First prompt"))
+                            .child(Textarea::new(&f.first_prompt)),
+                    )
                     .when(!is_kagent, |d| d.child(self.render_past(cx)))
                     .when_some(f.error.clone(), |d, e| d.child(div().text_sm().text_color(theme::red()).child(e)))
                     .child(
@@ -1141,7 +1173,12 @@ impl Fleet {
         col.child(header(format!("Your earlier sessions ({})", list.len()))).children(rows)
     }
 
-    fn render_session(&self, session: &Entity<Session>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_session(&self, session: &Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Entries first: rendering them needs `cx`, which the read below then borrows.
+        let sid = session.entity_id().as_u64();
+        let entries: Vec<AnyElement> = session.update(cx, |s, cx| {
+            s.transcript.iter().enumerate().map(|(ix, e)| render_entry(sid, ix, e, window, cx)).collect()
+        });
         let s = session.read(cx);
         let running = s.is_running();
         let meta = [
@@ -1203,9 +1240,6 @@ impl Fleet {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.remove_current(window, cx))),
             );
 
-        let sid = session.entity_id().as_u64();
-        let entries: Vec<AnyElement> =
-            s.transcript.iter().enumerate().map(|(ix, e)| render_entry(sid, ix, e)).collect();
         let transcript = div()
             .id("transcript")
             .flex_1()
@@ -1285,8 +1319,8 @@ impl Fleet {
             .flex()
             .gap_2()
             .items_center()
-            .child(div().flex_1().key_context(PROMPT_CONTEXT).child(Input::new(&self.prompt)))
-            .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_prompt(cx))));
+            .child(div().flex_1().child(Textarea::new(&self.prompt)))
+            .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_prompt(window, cx))));
 
         div()
             .flex_1()
@@ -1305,12 +1339,16 @@ impl Fleet {
 const TOOL_RESULT_LIMIT: usize = 8_000;
 
 /// `sid` and `ix` key each entry's element state (an open tool card stays open) per session.
-fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
+/// Messages are selectable text views: one selection can run across the whole transcript.
+fn render_entry(sid: u64, ix: usize, entry: &Entry, window: &mut Window, cx: &mut App) -> AnyElement {
     let id = SharedString::from(format!("entry-{sid}-{ix}"));
+    let text_view = |key: &str, text: &str| {
+        TextView::markdown(SharedString::from(format!("{id}-{key}")), text.to_owned()).selectable(true)
+    };
     match entry {
-        // Drag to select and ⌘C, or the copy button that appears on hover.
         Entry::User(text) => div()
             .group(id.clone())
+            .w_full()
             .flex()
             .flex_col()
             .items_end()
@@ -1318,40 +1356,31 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
             .child(
                 div()
                     .max_w(relative_w())
+                    .min_w(px(0.))
                     .px_3()
                     .py_2()
                     .rounded_lg()
                     .bg(theme::user_bubble())
-                    .child(SelectableText::new(SharedString::from(format!("{id}-text")), text.clone())),
+                    .child(text_view("text", text)),
             )
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
-        // Rendered markdown can't be selected, so a reply copies whole, as its markdown source.
         Entry::Assistant(text) => div()
             .group(id.clone())
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap_1()
             .text_color(theme::text())
-            .child(StreamingMarkdown::new(id.clone(), text.clone(), false))
+            .child(text_view("text", text))
             .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
-        Entry::Tool { name, summary, result, .. } => {
-            let state = match result {
-                None => StepState::Working,
-                Some((false, _)) => StepState::Done,
-                Some((true, _)) => StepState::Failed,
-            };
-            let mut card = ToolCallCard::new(id, name.clone(), state).summary(summary.clone());
-            if let Some((_, text)) = result.as_ref().filter(|(_, t)| !t.trim().is_empty()) {
-                card = card.result(truncate(text, TOOL_RESULT_LIMIT));
-            }
-            card.into_any_element()
-        }
+        Entry::Tool { name, summary, result, .. } => tool_card(&id, name, summary, result.as_ref(), window, cx),
         Entry::Notice(text) => div()
             .text_xs()
             .text_color(theme::text_faint())
-            .child(SelectableText::new(id, text.clone()))
+            .child(text_view("text", text))
             .into_any_element(),
         Entry::Error(text) => div()
             .px_3()
@@ -1360,7 +1389,7 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
             .text_sm()
             .text_color(theme::red())
             .bg(theme::with_alpha(theme::red(), 0.08))
-            .child(SelectableText::new(id, truncate(text, 2000)))
+            .child(text_view("text", &truncate(text, 2000)))
             .into_any_element(),
         Entry::TurnEnd { is_error, cost_usd, duration_ms } => {
             let mut parts = vec![if *is_error { "turn failed".to_owned() } else { "turn complete".to_owned() }];
@@ -1389,7 +1418,88 @@ fn hover_copy(id: &SharedString, text: SharedString) -> impl IntoElement {
     div()
         .invisible()
         .group_hover(id.clone(), |s| s.visible())
-        .child(CopyButton::new(SharedString::from(format!("{id}-copy")), text))
+        .child(Clipboard::new(SharedString::from(format!("{id}-copy"))).value(text))
+}
+
+/// A tool call: status, name and summary on one line; click to show its result.
+fn tool_card(
+    id: &SharedString,
+    name: &str,
+    summary: &str,
+    result: Option<&(bool, String)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let open = window.use_keyed_state(SharedString::from(format!("{id}-open")), cx, |_, _| false);
+    let is_open = *open.read(cx);
+    let (mark, color) = match result {
+        None => ("…", theme::text_muted()),
+        Some((false, _)) => ("✓", theme::green()),
+        Some((true, _)) => ("✕", theme::red()),
+    };
+    let body = result.map(|(_, t)| t.trim()).filter(|t| !t.is_empty()).map(|t| truncate(t, TOOL_RESULT_LIMIT));
+    let has_body = body.is_some();
+    div()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::tool_bg())
+        .text_sm()
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-head")))
+                .px_3()
+                .py_1p5()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(has_body, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(theme::hover_bg())).on_click(move |_, _, cx| {
+                        open.update(cx, |o, cx| {
+                            *o = !*o;
+                            cx.notify();
+                        })
+                    })
+                })
+                .child(div().w(px(14.)).text_color(color).child(mark))
+                .child(div().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
+                .child(div().flex_1().min_w(px(0.)).truncate().text_color(theme::text_muted()).child(summary.to_owned()))
+                .when(has_body, |d| d.child(div().text_xs().text_color(theme::text_faint()).child(if is_open { "▾" } else { "▸" }))),
+        )
+        .when_some(body.filter(|_| is_open), |d, body| {
+            d.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .font_family(theme::mono())
+                    .text_xs()
+                    .child(TextView::markdown(SharedString::from(format!("{id}-result")), format!("```\n{body}\n```")).selectable(true)),
+            )
+        })
+        .into_any_element()
+}
+
+/// `secondary-n` as the platform shows it: ⌘N on macOS, Ctrl+N elsewhere.
+fn key_label(keys: &str) -> String {
+    let mac = cfg!(target_os = "macos");
+    let parts: Vec<String> = keys
+        .split('-')
+        .map(|k| match k {
+            "secondary" if mac => "⌘".into(),
+            "secondary" => "Ctrl".into(),
+            "alt" if mac => "⌥".into(),
+            "alt" => "Alt".into(),
+            "shift" if mac => "⇧".into(),
+            "shift" => "Shift".into(),
+            "enter" => "Enter".into(),
+            "down" => "↓".into(),
+            "up" => "↑".into(),
+            k => k.to_uppercase(),
+        })
+        .collect();
+    parts.join(if mac { "" } else { "+" })
 }
 
 fn relative_w() -> gpui::DefiniteLength {
@@ -1397,9 +1507,9 @@ fn relative_w() -> gpui::DefiniteLength {
 }
 
 impl Render for Fleet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main: AnyElement = match (self.composing, self.current().cloned()) {
-            (false, Some(session)) => self.render_session(&session, cx).into_any_element(),
+            (false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),
             _ => self.render_composer(cx).into_any_element(),
         };
         div()

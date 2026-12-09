@@ -16,8 +16,8 @@ use gpui::{App, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOpt
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    gpui_platform::application().with_assets(ely_core::Assets).run(|cx: &mut App| {
-        ely_core::init(cx).expect("Ely failed to start");
+    gpui_platform::application().with_assets(gpui_kit_assets::Assets).run(|cx: &mut App| {
+        gpui_component::init(cx);
         theme::install(cx);
         fleet::bind_keys(cx);
         cx.set_menus(vec![Menu {
@@ -42,9 +42,13 @@ fn main() {
                 app_id: Some("dev.botabot.Botabot".into()),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| fleet::Fleet::new(window, cx)),
+            // gpui-component's Root hosts dialogs and the window-wide text selection.
+            |window, cx| {
+                let fleet = cx.new(|cx| fleet::Fleet::new(window, cx));
+                cx.new(|cx| gpui_component::Root::new(fleet, window, cx))
+            },
         )
-        .expect("failed to open window");
+        .detach();
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
