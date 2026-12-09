@@ -13,7 +13,9 @@ use crate::session::{Entry, Session, Status, truncate};
 use crate::history::{self, PastSession};
 use ely_agent::ToolCallCard;
 use ely_chat::{StepState, StreamingMarkdown};
+use ely_core::buttons::CopyButton;
 use ely_core::forms::{Input, InputEvent, TextInput};
+use ely_core::typography::SelectableText;
 use crate::{auth, store, theme};
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
@@ -1171,9 +1173,13 @@ const TOOL_RESULT_LIMIT: usize = 8_000;
 fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
     let id = SharedString::from(format!("entry-{sid}-{ix}"));
     match entry {
+        // Drag to select and ⌘C, or the copy button that appears on hover.
         Entry::User(text) => div()
+            .group(id.clone())
             .flex()
-            .justify_end()
+            .flex_col()
+            .items_end()
+            .gap_1()
             .child(
                 div()
                     .max_w(relative_w())
@@ -1181,12 +1187,19 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
                     .py_2()
                     .rounded_lg()
                     .bg(theme::user_bubble())
-                    .child(text.clone()),
+                    .child(SelectableText::new(SharedString::from(format!("{id}-text")), text.clone())),
             )
+            .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
+        // Rendered markdown can't be selected, so a reply copies whole, as its markdown source.
         Entry::Assistant(text) => div()
+            .group(id.clone())
+            .flex()
+            .flex_col()
+            .gap_1()
             .text_color(theme::text())
-            .child(StreamingMarkdown::new(id, text.clone(), false))
+            .child(StreamingMarkdown::new(id.clone(), text.clone(), false))
+            .child(hover_copy(&id, text.clone().into()))
             .into_any_element(),
         Entry::Tool { name, summary, result, .. } => {
             let state = match result {
@@ -1200,7 +1213,11 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
             }
             card.into_any_element()
         }
-        Entry::Notice(text) => div().text_xs().text_color(theme::text_faint()).child(text.clone()).into_any_element(),
+        Entry::Notice(text) => div()
+            .text_xs()
+            .text_color(theme::text_faint())
+            .child(SelectableText::new(id, text.clone()))
+            .into_any_element(),
         Entry::Error(text) => div()
             .px_3()
             .py_2()
@@ -1208,7 +1225,7 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
             .text_sm()
             .text_color(theme::red())
             .bg(theme::with_alpha(theme::red(), 0.08))
-            .child(truncate(text, 2000))
+            .child(SelectableText::new(id, truncate(text, 2000)))
             .into_any_element(),
         Entry::TurnEnd { is_error, cost_usd, duration_ms } => {
             let mut parts = vec![if *is_error { "turn failed".to_owned() } else { "turn complete".to_owned() }];
@@ -1230,6 +1247,14 @@ fn render_entry(sid: u64, ix: usize, entry: &Entry) -> AnyElement {
                 .into_any_element()
         }
     }
+}
+
+/// A copy button that shows while the pointer is over its message (the `group` named `id`).
+fn hover_copy(id: &SharedString, text: SharedString) -> impl IntoElement {
+    div()
+        .invisible()
+        .group_hover(id.clone(), |s| s.visible())
+        .child(CopyButton::new(SharedString::from(format!("{id}-copy")), text))
 }
 
 fn relative_w() -> gpui::DefiniteLength {

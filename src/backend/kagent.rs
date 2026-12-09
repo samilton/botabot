@@ -369,7 +369,7 @@ fn explain_status(status: ureq::http::StatusCode, body: &str) -> anyhow::Error {
     let body = body.trim();
     match status.as_u16() {
         401 => anyhow!("401 Unauthorized from the gateway: sign in with Entra (sidebar), or the token's issuer/audience doesn't match the gateway policy. {body}"),
-        403 => anyhow!("403 Forbidden: agentgateway's authorization policy denied this identity (e.g. not in the operators group). {body}"),
+        403 => anyhow!("403 Forbidden: you're signed in, but your account has no Botabot role (Botabot.User) for this kagent. Ask an admin to assign one. {body}"),
         _ => anyhow!("HTTP {status}: {body}"),
     }
 }
