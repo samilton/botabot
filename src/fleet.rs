@@ -159,14 +159,6 @@ impl Fleet {
                     if wants_agents && stale {
                         this.refresh_agents(cx);
                     }
-                    if typed.starts_with(['@', '/']) {
-                        let agents = match &this.form.agents {
-                            AgentList::Loaded(l) => format!("{} agents", l.len()),
-                            AgentList::Loading => "agents loading".into(),
-                            AgentList::Failed(e) => format!("agents failed: {e}"),
-                        };
-                        log::debug!("typed {typed:?}: {} suggestion(s), {agents}", this.hints(cx).len());
-                    }
                     cx.notify()
                 }
                 _ => {}
