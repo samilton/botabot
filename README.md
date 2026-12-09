@@ -82,7 +82,26 @@ kubectl -n kagent port-forward svc/kagent-controller 8083
 ```
 
 Then create a session with backend *kagent*, URL `http://127.0.0.1:8083`, and agent
-`kagent/k8s-agent` (namespace/name). This uses kagent **0.x** A2A paths; kagent 1.0 isn't supported yet.
+`kagent/k8s-agent` (namespace/name). Botabot speaks A2A 1.0 to kagent 1.x, and falls back to 0.x paths.
+
+**Conversations.** A conversation can hold several agents, each its own kagent session, shown as
+one transcript. Pick several agents in New Session, or use **+ Add agent** (or `/add ns/name`) in a
+conversation. Click an agent's chip, or start a message with `@coder`, to choose who you're talking
+to.
+
+**Slash commands** expand into a prompt for the agent that has them: type `/` to see them.
+Built in: `/clone <org>/<repo>` and `/status` for `coder`, and `/kubectx <namespace>` for
+`k8s-helper`. Add your own per agent in `commands.json` in Botabot's config folder:
+
+```json
+{ "kagent/coder": [ { "name": "review", "usage": "<pr url>",
+    "description": "Review a pull request",
+    "prompt": "Review {args}: correctness first, then tests." } ] }
+```
+
+**Schedules** (sidebar) send an agent the same prompt on a cron schedule, through kagent's
+scheduled runs. Each run is a new session you own; open it from the schedule's runs. `/schedule
+<prompt>` in a conversation starts one for the agent you're talking to.
 
 For a gateway-protected setup with **Entra ID sign-in** (agentgateway in front of kagent on kind,
 Entra apps via OpenTofu), see [`lab/README.md`](lab/README.md). When

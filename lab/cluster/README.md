@@ -72,6 +72,10 @@ helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 
 
 Botabot's `auth.json` needs `"default_scope": "api://<server client id>/access_as_user"`.
 
+The kagent route also forwards `/api/kagent.api.v1.ScheduledRunService/`, so Botabot's Schedules page
+can reach kagent's scheduled runs (gRPC-Web over HTTP/1.1) with the same sign-in. Each schedule
+belongs to the person who made it, and its runs are their sessions.
+
 ## GitHub access (two organizations)
 
 `github-access.yaml` lets coding agents clone and push only in **elevatdTraining** and

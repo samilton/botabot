@@ -201,7 +201,7 @@ pub fn list_agents(kagent_url: &str) -> anyhow::Result<Vec<String>> {
     parse_agent_list(&text)
 }
 
-fn base_url(kagent_url: &str) -> &str {
+pub(crate) fn base_url(kagent_url: &str) -> &str {
     let base = kagent_url.trim().trim_end_matches('/');
     if base.is_empty() { "http://127.0.0.1:8083" } else { base }
 }
@@ -402,6 +402,9 @@ fn replay_tasks(mut tasks: Vec<Value>) -> Vec<SessionEvent> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for task in tasks {
+        if let Some(at) = task.pointer("/status/timestamp").and_then(Value::as_str).and_then(parse_rfc3339) {
+            out.push(SessionEvent::At(at));
+        }
         for message in task.get("history").and_then(Value::as_array).into_iter().flatten() {
             if message.get("role").and_then(Value::as_str) != Some("ROLE_USER") {
                 continue;
@@ -448,7 +451,7 @@ fn rpc(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": uuid::Uuid::new_v4().to_string(), "method": method, "params": params})
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
@@ -456,7 +459,7 @@ fn agent() -> ureq::Agent {
 }
 
 /// Bearer token for this agent: an explicit env token, else Entra (if configured).
-fn bearer(agent_ref: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn bearer(agent_ref: &str) -> anyhow::Result<Option<String>> {
     if let Ok(t) = std::env::var("BOTABOT_KAGENT_TOKEN")
         && !t.is_empty()
     {
@@ -467,14 +470,14 @@ fn bearer(agent_ref: &str) -> anyhow::Result<Option<String>> {
     crate::auth::access_token(&cfg, scope).map(Some)
 }
 
-fn with_auth<B>(req: ureq::RequestBuilder<B>, token: Option<&str>) -> ureq::RequestBuilder<B> {
+pub(crate) fn with_auth<B>(req: ureq::RequestBuilder<B>, token: Option<&str>) -> ureq::RequestBuilder<B> {
     match token {
         Some(t) => req.header("Authorization", format!("Bearer {t}")),
         None => req,
     }
 }
 
-fn explain_status(status: ureq::http::StatusCode, body: &str) -> anyhow::Error {
+pub(crate) fn explain_status(status: ureq::http::StatusCode, body: &str) -> anyhow::Error {
     let body = body.trim();
     match status.as_u16() {
         401 => anyhow!("401 Unauthorized from the gateway: sign in with Entra (sidebar), or the token's issuer/audience doesn't match the gateway policy. {body}"),
