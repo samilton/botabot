@@ -72,57 +72,70 @@ helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 
 
 Botabot's `auth.json` needs `"default_scope": "api://<server client id>/access_as_user"`.
 
+The kagent route also forwards `/api/kagent.api.v1.ScheduledRunService/`, so Botabot's Schedules page
+can reach kagent's scheduled runs (gRPC-Web over HTTP/1.1) with the same sign-in. Each schedule
+belongs to the person who made it, and its runs are their sessions.
+
 ## GitHub access (two organizations)
 
-`github-access.yaml` lets coding agents clone and push only in **elevatdTraining** and
-**BubbleTimeCapsule**. Sandboxes reach GitHub only through the `git` agentgateway, which routes
-those two organizations' paths, each with its own short-lived token, and returns 404 for
-anything else. Agents get it through `egressPolicyRefs: [github-via-gateway]`; nothing else
-gives a sandbox a route to GitHub (from `coder`, `git ls-remote https://github.com/...` fails
-with "Could not resolve host"). `coder`'s prompt has it run, once per session:
+**The rule:** an agent never acts beyond what the person it works for could do, never takes
+credit as itself, and reaches GitHub only through a path we control and log. Git is a path to
+security problems, data exfiltration and destruction, so it is managed here, not in the agent.
 
-```sh
-git config --global url."http://git.agentgateway-system.svc.cluster.local:8080/".insteadOf https://github.com/
+Agents use git **as the person**, through `git-broker` (`git-broker.yaml`, source in
+`lab/git-broker/`), and never hold a credential:
+
+```
+agent sandbox ──▶ Substrate egress ──▶ agentgateway "git" ──▶ git-broker ──▶ GitHub
+                  (adds the session's   (allowlist:          (whose session? that person's
+                   signed identity)      github-access.yaml)  own GitHub token, their rules)
 ```
 
-after which ordinary `https://github.com/<org>/<repo>` URLs work. (A custom image could bake
-this into `/etc/gitconfig` instead.)
+- **Network:** `egressPolicyRefs: [github-via-gateway]` is a sandbox's only route to GitHub;
+  github.com doesn't resolve. The gateway routes only git fetch/push and a few pull-request API
+  calls in **elevatdTraining** and **BubbleTimeCapsule**, plus `/whoami`.
+- **Identity:** Substrate injects the session's signed token outside the sandbox (the agent sends
+  a placeholder header). The broker asks kagent which session and agent it is, and who created
+  the session, and acts with that person's GitHub user token. Nobody linked: refused, never a
+  fallback identity. Commits carry the person's name and noreply email from `/whoami`, plus an
+  `Agent-Session:` trailer; PR bodies get the same.
+- **Limits:** pushes only to new or existing non-default branches; no deletions, no tags, no push
+  certs. The person's own permissions apply, capped by the App's. Every request is logged.
+- **Linking:** the first time an agent needs an organization, Botabot asks the person to link
+  GitHub (GitHub's browser sign-in; the token goes from GitHub to the broker, which keeps it in a
+  Secret in its own namespace). Settings → GitHub lists links, with Unlink (revokes it).
+
+`coder`'s prompt sets the `insteadOf` URL and placeholder header, then runs `/whoami`'s
+`git config` commands.
 
 **One GitHub App per organization**, created under the organization (Settings → Developer
-settings → GitHub Apps → New GitHub App):
+settings → GitHub Apps → New GitHub App). It is used only for people's own sign-ins: nothing in
+the cluster holds its private key or acts as the App.
 
 | Setting | Value |
 |---|---|
+| Callback URL | `https://<vm>.<tailnet>.ts.net/github/callback` (`vm.sh tailnet` serves only that path) |
+| Device flow | Enabled (fallback) |
+| Expire user tokens | On |
 | Webhook | Off (untick *Active*) |
-| Repository permissions | Contents: **Read and write** · Pull requests: **Read and write** · Metadata: Read (required) |
-| Optional | Issues: Read and write · Checks: Read · Commit statuses: Read |
+| Repository permissions | Contents: Read and write · Pull requests: Read and write · Metadata: Read |
 | Leave at *No access* | Workflows, Administration, Secrets, Environments, everything else |
-| Organization / account permissions | None |
 | Where can it be installed | Only on this account |
 
-Then **Generate a private key** (a `.pem` downloads) and note the **App ID**. **Install App** →
-*Only select repositories* → pick the ones agents may use, and note the **installation ID**
-(the number at the end of the installation's settings URL). Load them from your own machine;
-the key never needs to go anywhere else:
+Install it on the repositories agents may use. Generate a **client secret** and load it with the
+client ID (your own terminal; it never goes anywhere else), then restart the broker:
 
 ```sh
-scp <key>.pem botabot@botabot-lab:/tmp/key.pem
-ssh botabot@botabot-lab 'kubectl -n agentgateway-system create secret generic github-app-elevatd \
-  --from-file=private-key.pem=/tmp/key.pem --from-literal=app-id=<app id> \
-  --from-literal=installation-id=<installation id> && shred -u /tmp/key.pem'
+ssh botabot@botabot-lab 'kubectl -n git-broker create secret generic github-oauth-elevatd \
+  --from-literal=client-id=<client id> --from-literal=client-secret=<secret> &&
+  kubectl -n git-broker rollout restart deploy/git-broker'
 ```
 
-(and `github-app-bubble` for BubbleTimeCapsule). In each organization, add a **ruleset** on
-default branches: require a pull request, block force pushes and deletions, and don't add the
-App to the bypass list.
+(`github-oauth-bubble` for BubbleTimeCapsule). In each organization, add a **ruleset** on default
+branches: require a pull request, block force pushes and deletions.
 
-The refresher image is alpine/k8s plus openssl, built on the VM:
-
-```sh
-mkdir -p ~/github-token-img && cd ~/github-token-img
-printf 'FROM alpine/k8s:1.37.3\nRUN apk add --no-cache openssl\n' > Dockerfile
-docker build -t botabot/github-token:0.1 . && kind load docker-image botabot/github-token:0.1 --name botabot-lab
-```
+The broker image is built on the VM from `lab/git-broker/` (`docker build -t
+botabot/git-broker:<version> .`, then `kind load docker-image`).
 
 ## The whoami image
 

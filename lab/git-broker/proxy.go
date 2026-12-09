@@ -1,0 +1,357 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var gitPath = regexp.MustCompile(`^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/(info/refs|git-upload-pack|git-receive-pack)$`)
+
+const zeroID = "0000000000000000000000000000000000000000"
+
+// who resolves the request's person and their GitHub link for org, answering the sandbox
+// itself when either is missing.
+func (b *Broker) who(w http.ResponseWriter, r *http.Request, orgName string) (*Owner, *Org, *Link, bool) {
+	o, err := b.owner(r)
+	if err != nil {
+		b.audit(r, nil, "decision", "deny", "reason", err.Error())
+		deny(w, http.StatusForbidden, "this request doesn't come from an agent session ("+err.Error()+")")
+		return nil, nil, nil, false
+	}
+	org := b.org(orgName)
+	if org == nil {
+		b.audit(r, o, "decision", "deny", "reason", "organization not configured", "org", orgName)
+		deny(w, http.StatusNotFound, "repository not found")
+		return nil, nil, nil, false
+	}
+	link, err := b.token(r.Context(), o.Creator, org)
+	if err != nil {
+		reason := "GitHub isn't linked for " + org.Name + ": Botabot will ask the person to link it; try again after they have"
+		if errors.Is(err, errNotLinked) {
+			b.needs.add(o.Creator, org.Name, o.Session, o.Agent)
+		} else {
+			reason = "couldn't get the person's GitHub access: " + err.Error()
+		}
+		b.audit(r, o, "decision", "deny", "reason", reason, "org", org.Name)
+		deny(w, http.StatusForbidden, reason)
+		return nil, nil, nil, false
+	}
+	return o, org, link, true
+}
+
+func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request) {
+	m := gitPath.FindStringSubmatch(r.URL.Path)
+	if m == nil {
+		b.audit(r, nil, "decision", "deny", "reason", "not a git path")
+		deny(w, http.StatusNotFound, "not found")
+		return
+	}
+	orgName, repo, rest := m[1], m[2], m[3]
+	service := r.URL.Query().Get("service")
+	var op string
+	switch {
+	case r.Method == "GET" && rest == "info/refs" && service == "git-upload-pack":
+		op = "read"
+	case r.Method == "GET" && rest == "info/refs" && service == "git-receive-pack":
+		op = "push-start"
+	case r.Method == "POST" && rest == "git-upload-pack":
+		op = "read"
+	case r.Method == "POST" && rest == "git-receive-pack":
+		op = "push"
+	default:
+		b.audit(r, nil, "decision", "deny", "reason", "git operation not allowed")
+		deny(w, http.StatusForbidden, "that git operation isn't allowed")
+		return
+	}
+	o, org, link, ok := b.who(w, r, orgName)
+	if !ok {
+		return
+	}
+
+	body := io.Reader(r.Body)
+	var refs []string
+	if op == "push" {
+		var err error
+		body, refs, err = b.checkPush(r, link, org.Name, repo)
+		if err != nil {
+			b.audit(r, o, "op", op, "org", org.Name, "repo", repo, "refs", refs, "decision", "deny", "reason", err.Error())
+			deny(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+
+	target := "https://github.com/" + org.Name + "/" + repo + ".git/" + rest
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	req, _ := http.NewRequestWithContext(r.Context(), r.Method, target, body)
+	for _, h := range []string{"Content-Type", "Accept", "Accept-Encoding", "Git-Protocol", "User-Agent"} {
+		if v := r.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	if op != "push" && r.Header.Get("Content-Encoding") != "" {
+		req.Header.Set("Content-Encoding", r.Header.Get("Content-Encoding"))
+	}
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(link.Login+":"+link.AccessToken)))
+	resp, err := b.http.Do(req)
+	if err != nil {
+		b.audit(r, o, "op", op, "org", org.Name, "repo", repo, "decision", "error", "reason", err.Error())
+		deny(w, http.StatusBadGateway, "GitHub didn't answer")
+		return
+	}
+	defer resp.Body.Close()
+	for _, h := range []string{"Content-Type", "Content-Encoding", "Cache-Control", "Expires", "Pragma"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	n, _ := io.Copy(w, resp.Body)
+	b.audit(r, o, "op", op, "org", org.Name, "repo", repo, "refs", refs, "login", link.Login,
+		"decision", "allow", "status", resp.StatusCode, "bytes", n)
+}
+
+// checkPush reads a receive-pack request's commands and refuses anything but creating or
+// updating ordinary branches other than the default one. It returns the body to send on.
+func (b *Broker) checkPush(r *http.Request, link *Link, org, repo string) (io.Reader, []string, error) {
+	var in io.Reader = r.Body
+	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+		zr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, nil, errors.New("unreadable push")
+		}
+		in = zr
+	}
+	br := bufio.NewReaderSize(in, 64<<10)
+	var head bytes.Buffer
+	var refs []string
+	def, err := b.defaultBranch(r.Context(), link, org, repo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("couldn't check the repository: %v", err)
+	}
+	for {
+		var lenHex [4]byte
+		if _, err := io.ReadFull(br, lenHex[:]); err != nil {
+			return nil, refs, errors.New("unreadable push")
+		}
+		head.Write(lenHex[:])
+		n, err := strconv.ParseUint(string(lenHex[:]), 16, 16)
+		if err != nil {
+			return nil, refs, errors.New("unreadable push")
+		}
+		if n == 0 { // flush: the commands are over; the pack follows
+			break
+		}
+		if n < 4 || head.Len() > 1<<20 {
+			return nil, refs, errors.New("unreadable push")
+		}
+		line := make([]byte, n-4)
+		if _, err := io.ReadFull(br, line); err != nil {
+			return nil, refs, errors.New("unreadable push")
+		}
+		head.Write(line)
+		cmd, _, _ := strings.Cut(strings.TrimRight(string(line), "\n"), "\x00")
+		if strings.HasPrefix(cmd, "shallow ") {
+			continue
+		}
+		if strings.HasPrefix(cmd, "push-cert") {
+			return nil, refs, errors.New("signed pushes aren't supported")
+		}
+		f := strings.Fields(cmd)
+		if len(f) != 3 {
+			return nil, refs, errors.New("unreadable push")
+		}
+		oldID, newID, ref := f[0], f[1], f[2]
+		refs = append(refs, ref+" "+short(oldID)+".."+short(newID))
+		branch, isBranch := strings.CutPrefix(ref, "refs/heads/")
+		switch {
+		case !isBranch:
+			return nil, refs, fmt.Errorf("only branches can be pushed (not %s)", ref)
+		case newID == zeroID:
+			return nil, refs, fmt.Errorf("deleting branches isn't allowed (%s)", branch)
+		case branch == def:
+			return nil, refs, fmt.Errorf("pushing to the default branch (%s) isn't allowed: push a branch and open a pull request", def)
+		}
+	}
+	return io.MultiReader(bytes.NewReader(head.Bytes()), br), refs, nil
+}
+
+func short(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+var defaults sync.Map // "org/repo" -> struct{name string; at time.Time}
+
+type cachedDefault struct {
+	name string
+	at   time.Time
+}
+
+func (b *Broker) defaultBranch(ctx context.Context, link *Link, org, repo string) (string, error) {
+	key := strings.ToLower(org + "/" + repo)
+	if v, ok := defaults.Load(key); ok && time.Since(v.(cachedDefault).at) < 10*time.Minute {
+		return v.(cachedDefault).name, nil
+	}
+	var info struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := b.githubAPI(ctx, link, "GET", "/repos/"+org+"/"+repo, nil, &info); err != nil {
+		return "", err
+	}
+	if info.DefaultBranch == "" {
+		return "", errors.New("no default branch")
+	}
+	defaults.Store(key, cachedDefault{info.DefaultBranch, time.Now()})
+	return info.DefaultBranch, nil
+}
+
+func (b *Broker) githubAPI(ctx context.Context, link *Link, method, path string, body io.Reader, out any) error {
+	req, _ := http.NewRequestWithContext(ctx, method, "https://api.github.com"+path, body)
+	req.Header.Set("Authorization", "Bearer "+link.AccessToken)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := b.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("GitHub %s %s: HTTP %d", method, path, resp.StatusCode)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// The GitHub API calls agents may make, always as their person: read a repository and its
+// pull requests, and open one. Nothing that creates repositories, changes settings, deletes,
+// merges, or reaches outside the configured organizations.
+var apiAllowed = []struct {
+	method string
+	re     *regexp.Regexp
+	op     string
+}{
+	{"GET", regexp.MustCompile(`^/api/repos/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$`), "repo"},
+	{"GET", regexp.MustCompile(`^/api/repos/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pulls$`), "list-prs"},
+	{"GET", regexp.MustCompile(`^/api/repos/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pulls/[0-9]+$`), "read-pr"},
+	{"POST", regexp.MustCompile(`^/api/repos/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pulls$`), "open-pr"},
+}
+
+func (b *Broker) handleAPI(w http.ResponseWriter, r *http.Request) {
+	var op, orgName, repo string
+	for _, a := range apiAllowed {
+		if m := a.re.FindStringSubmatch(r.URL.Path); m != nil && r.Method == a.method {
+			op, orgName, repo = a.op, m[1], m[2]
+			break
+		}
+	}
+	if op == "" {
+		b.audit(r, nil, "decision", "deny", "reason", "API call not allowed")
+		deny(w, http.StatusForbidden, "that GitHub API call isn't allowed")
+		return
+	}
+	o, org, link, ok := b.who(w, r, orgName)
+	if !ok {
+		return
+	}
+	var body io.Reader
+	var detail []any
+	if op == "open-pr" {
+		var pr map[string]any
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&pr); err != nil {
+			deny(w, http.StatusBadRequest, "the pull request isn't valid JSON")
+			return
+		}
+		head, _ := pr["head"].(string)
+		if owner, _, cross := strings.Cut(head, ":"); cross && !strings.EqualFold(owner, org.Name) {
+			b.audit(r, o, "op", op, "org", org.Name, "repo", repo, "decision", "deny", "reason", "cross-repository head")
+			deny(w, http.StatusForbidden, "a pull request's branch must be in the same repository")
+			return
+		}
+		// Traceable to the conversation, without crediting the agent.
+		text, _ := pr["body"].(string)
+		pr["body"] = strings.TrimSpace(text) + "\n\nAgent-Session: " + o.Session
+		detail = []any{"head", head, "base", pr["base"], "title", pr["title"]}
+		buf, _ := json.Marshal(pr)
+		body = bytes.NewReader(buf)
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api")
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	req, _ := http.NewRequestWithContext(r.Context(), r.Method, "https://api.github.com"+path, body)
+	req.Header.Set("Authorization", "Bearer "+link.AccessToken)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := b.http.Do(req)
+	if err != nil {
+		deny(w, http.StatusBadGateway, "GitHub didn't answer")
+		return
+	}
+	defer resp.Body.Close()
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 16<<20))
+	b.audit(r, o, append([]any{"op", op, "org", org.Name, "repo", repo, "login", link.Login,
+		"decision", "allow", "status", resp.StatusCode}, detail...)...)
+}
+
+// handleWhoami tells the agent whose behalf it's working on: the git author to use (the
+// person's own name and GitHub noreply address) and the session to cite. No credentials.
+func (b *Broker) handleWhoami(w http.ResponseWriter, r *http.Request) {
+	o, err := b.owner(r)
+	if err != nil {
+		deny(w, http.StatusForbidden, "this request doesn't come from an agent session ("+err.Error()+")")
+		return
+	}
+	type orgInfo struct {
+		Org    string `json:"org"`
+		Linked bool   `json:"linked"`
+		Login  string `json:"login,omitempty"`
+		Name   string `json:"name,omitempty"`
+		Email  string `json:"email,omitempty"`
+	}
+	out := []orgInfo{}
+	var author *Link
+	for _, org := range b.orgs {
+		info := orgInfo{Org: org.Name}
+		if l, err := b.store.Get(r.Context(), o.Creator, org.Name); err == nil {
+			info.Linked, info.Login, info.Name, info.Email = true, l.Login, l.Name, l.Email()
+			author = l
+		}
+		out = append(out, info)
+	}
+	reply := map[string]any{"session": o.Session, "agent": o.Agent, "orgs": out,
+		"trailer": "Agent-Session: " + o.Session}
+	if author != nil {
+		reply["git_config"] = []string{
+			fmt.Sprintf("git config --global user.name %q", author.Name),
+			fmt.Sprintf("git config --global user.email %q", author.Email()),
+		}
+	} else {
+		reply["message"] = "The person hasn't linked GitHub in Botabot yet; git and pull requests are unavailable until they do."
+	}
+	b.audit(r, o, "op", "whoami", "decision", "allow")
+	writeJSON(w, 200, reply)
+}

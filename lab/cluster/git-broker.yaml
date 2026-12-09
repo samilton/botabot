@@ -1,0 +1,141 @@
+# git-broker: coding agents use git and GitHub as the person they work for, never as themselves,
+# and never hold that person's credentials. See lab/git-broker/main.go for the whole design.
+#
+# envsubst template (same values as kagent-auth.yaml):
+#   ISSUER    https://login.microsoftonline.com/<tenant>/v2.0
+#   JWKS_URI  https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
+#   AUDIENCE  the Botabot server API's client ID
+#   CALLBACK_URL  https://<vm>.<tailnet>.ts.net/github/callback, the App's registered callback URL
+#
+# Each organization's GitHub App gives the broker its client ID and a client secret (made by the
+# App's owner, loaded from their own machine; see lab/cluster/README.md):
+#   kubectl -n git-broker create secret generic github-oauth-elevatd \
+#     --from-literal=client-id=<Iv…> --from-literal=client-secret=<…>
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: git-broker
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: git-broker
+  namespace: git-broker
+automountServiceAccountToken: true
+---
+# People's GitHub links are Secrets in this namespace, and this is all the broker may touch.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: git-broker-links
+  namespace: git-broker
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: git-broker-links
+  namespace: git-broker
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: git-broker-links}
+subjects:
+  - {kind: ServiceAccount, name: git-broker, namespace: git-broker}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: git-broker
+  namespace: git-broker
+spec:
+  replicas: 1 # links in progress are held in memory
+  selector:
+    matchLabels: {app: git-broker}
+  template:
+    metadata:
+      labels: {app: git-broker}
+    spec:
+      serviceAccountName: git-broker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: broker
+          image: botabot/git-broker:0.5
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: KAGENT_URL, value: "http://kagent-controller.kagent.svc.cluster.local:8083"}
+            - {name: ENTRA_ISSUER, value: "${ISSUER}"}
+            - {name: ENTRA_JWKS_URI, value: "${JWKS_URI}"}
+            - {name: ENTRA_AUDIENCE, value: "${AUDIENCE}"}
+            - {name: CALLBACK_URL, value: "${CALLBACK_URL}"}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: elevatd, mountPath: /etc/git-broker/apps/elevatdTraining, readOnly: true}
+            - {name: bubble, mountPath: /etc/git-broker/apps/BubbleTimeCapsule, readOnly: true}
+            - {name: kagent-token, mountPath: /var/run/secrets/kagent, readOnly: true}
+      volumes:
+        # An organization without its secret is simply not offered.
+        - name: elevatd
+          secret: {secretName: github-oauth-elevatd, optional: true}
+        - name: bubble
+          secret: {secretName: github-oauth-bubble, optional: true}
+        # The broker's own kagent credential: it reads session owners (kagent-invocation audience).
+        - name: kagent-token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: kagent-invocation, expirationSeconds: 3600}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: git-broker
+  namespace: git-broker
+spec:
+  selector: {app: git-broker}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Only the two gateways reach the broker: `git` (sandboxes) and `kagent` (people, signed in).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: git-broker-gateways-only
+  namespace: git-broker
+spec:
+  podSelector: {matchLabels: {app: git-broker}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchExpressions:
+              - {key: gateway.networking.k8s.io/gateway-name, operator: In, values: [git, kagent]}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-to-git-broker
+  namespace: git-broker
+spec:
+  from:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: agentgateway-system}
+  to:
+    - {group: "", kind: Service, name: git-broker}

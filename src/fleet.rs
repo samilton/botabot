@@ -1,6 +1,6 @@
 //! The root view: fleet sidebar + the selected session (or the new-session form).
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight,
@@ -14,7 +14,13 @@ use crate::history::{self, PastSession};
 use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::text::TextView;
+use crate::commands::{self, Parsed};
 use crate::{auth, store, theme};
+
+#[path = "schedules_view.rs"]
+mod schedules_view;
+#[path = "github_view.rs"]
+mod github_view;
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
 
@@ -87,6 +93,12 @@ pub struct Fleet {
     signing_in: bool,
     auth_error: Option<String>,
     shortcuts_open: bool,
+    /// The add-an-agent row under a conversation's agents is open.
+    adding: bool,
+    /// The Schedules page is showing (instead of a session or the form).
+    scheduling: bool,
+    board: schedules_view::Board,
+    github: github_view::Links,
     _past_task: Option<Task<()>>,
     _agents_task: Option<Task<()>>,
     kagent_past: KagentPast,
@@ -135,8 +147,24 @@ impl Fleet {
 
         // Enter sends; Shift-Enter adds a line.
         let mut subs = vec![cx.subscribe_in(&prompt, window, |this, _, e: &InputEvent, window, cx| {
-            if matches!(e, InputEvent::PressEnter { shift: false, .. }) {
-                this.send_prompt(window, cx)
+            match e {
+                InputEvent::PressEnter { shift: false, .. } => this.send_prompt(window, cx),
+                // The hints follow what's typed; agent suggestions need kagent's agent list.
+                InputEvent::Change => {
+                    let typed = this.prompt.read(cx).value().trim_start().to_owned();
+                    let wants_agents = typed.starts_with('@') || typed.starts_with("/add ");
+                    // Never asked yet, or the last try failed (refresh_agents waits for typing to pause).
+                    let stale = match this.form.agents {
+                        AgentList::Loading => this._agents_task.is_none(),
+                        AgentList::Failed(_) => true,
+                        AgentList::Loaded(_) => false,
+                    };
+                    if wants_agents && stale {
+                        this.refresh_agents(cx);
+                    }
+                    cx.notify()
+                }
+                _ => {}
             }
         })];
         // In the form, Enter in a one-line field starts the session; in the first prompt, ⌘/Ctrl-Enter.
@@ -161,6 +189,22 @@ impl Fleet {
         subs.push(cx.subscribe(&form.cwd, |this, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 this.refresh_past(cx)
+            }
+        }));
+
+        let board = schedules_view::Board::new(window, cx);
+
+        // Tab in the composer takes the first suggestion. This has to run before key bindings:
+        // the textarea binds Tab to indent, and bindings win over key-down handlers.
+        let fleet = cx.entity().downgrade();
+        let composer = prompt.focus_handle(cx);
+        subs.push(cx.intercept_keystrokes(move |e, window, cx| {
+            let k = &e.keystroke;
+            if k.key != "tab" || k.modifiers.modified() || !composer.is_focused(window) {
+                return;
+            }
+            if fleet.update(cx, |this, cx| this.accept_hint(window, cx)).unwrap_or(false) {
+                cx.stop_propagation();
             }
         }));
 
@@ -191,6 +235,10 @@ impl Fleet {
             signing_in: false,
             auth_error: None,
             shortcuts_open: false,
+            adding: false,
+            scheduling: false,
+            board,
+            github: github_view::Links::default(),
             _past_task: None,
             _agents_task: None,
             kagent_past: KagentPast::Idle,
@@ -217,8 +265,24 @@ impl Fleet {
     }
 
     fn add_session(&mut self, config: SessionConfig, cx: &mut Context<Self>) -> Entity<Session> {
-        let session = cx.new(|_| Session::new(config));
-        self._subs.push(cx.observe(&session, |_, _, cx| cx.notify()));
+        // A conversation shows one merged transcript, so its sessions share one scroll position.
+        let shared = config.conversation.as_ref().and_then(|c| {
+            self.sessions
+                .iter()
+                .find(|s| s.read(cx).config.conversation.as_ref() == Some(c))
+                .map(|s| s.read(cx).scroll.clone())
+        });
+        let session = cx.new(|_| {
+            let mut s = Session::new(config);
+            if let Some(scroll) = shared {
+                s.scroll = scroll;
+            }
+            s
+        });
+        self._subs.push(cx.observe(&session, |this, s, cx| {
+            this.watch_turns(&s, cx);
+            cx.notify()
+        }));
         self._subs.push(cx.subscribe(&session, |this, _, _: &crate::session::ConfigChanged, cx| this.save(cx)));
         session.update(cx, |s, cx| s.load_history(cx));
         self.sessions.push(session.clone());
@@ -302,25 +366,27 @@ impl Fleet {
         let KagentPast::Loaded(list) = &self.kagent_past else { return };
         let Some(past) = list.get(ix).cloned() else { return };
         let Some(agent) = self.form.picked.first().cloned() else { return };
-        if let Some(existing) = self
-            .sessions
-            .iter()
-            .position(|s| s.read(cx).config.resume.as_deref() == Some(past.id.as_str()))
-        {
+        self.open_kagent_session(agent, past.id, &past.title, window, cx);
+    }
+
+    /// Opens kagent session `id` with `agent` (or jumps to it if it's already in the fleet).
+    fn open_kagent_session(&mut self, agent: String, id: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(existing) = self.sessions.iter().position(|s| s.read(cx).config.resume.as_deref() == Some(id.as_str())) {
             self.select(existing, window, cx);
             return;
         }
         let f = &self.form;
         let text = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_owned();
         let config = SessionConfig {
-            name: truncate(&past.title, 40),
+            name: truncate(title, 40),
             backend: BackendKind::Kagent,
             cwd: text(&f.cwd, cx),
             model: text(&f.model, cx),
             permission_mode: f.mode,
-            resume: Some(past.id.clone()),
+            resume: Some(id),
             kagent_url: text(&f.kagent_url, cx),
             kagent_agent: agent,
+            conversation: None,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -457,6 +523,7 @@ impl Fleet {
             .gap_1()
             .child(div().text_xs().text_color(theme::text_muted()).child("kagent identity"))
             .child(body)
+
             .when_some(self.auth_error.clone(), |d, e| {
                 d.child(div().text_xs().text_color(theme::red()).child(truncate(&e, 300)))
             })
@@ -511,6 +578,7 @@ impl Fleet {
             resume: Some(past.id.clone()),
             kagent_url: String::new(),
             kagent_agent: String::new(),
+            conversation: None,
         };
         let session = self.add_session(config, cx);
         session.update(cx, |s, cx| s.start(cx));
@@ -527,22 +595,116 @@ impl Fleet {
         self.selected.and_then(|i| self.sessions.get(i))
     }
 
+    /// The first session of each conversation (and every session that isn't in one), in order.
+    fn leads(&self, cx: &App) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        (0..self.sessions.len())
+            .filter(|&i| match &self.sessions[i].read(cx).config.conversation {
+                Some(c) => seen.insert(c.clone()),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// The sessions in session `ix`'s conversation (just `ix` when it isn't in one).
+    fn members(&self, ix: usize, cx: &App) -> Vec<usize> {
+        let Some(conversation) = self.sessions.get(ix).and_then(|s| s.read(cx).config.conversation.clone()) else {
+            return vec![ix];
+        };
+        (0..self.sessions.len())
+            .filter(|&i| self.sessions[i].read(cx).config.conversation.as_ref() == Some(&conversation))
+            .collect()
+    }
+
+    /// How commands address each member: its agent (namespace/name), or its name.
+    fn member_names(&self, group: &[usize], cx: &App) -> Vec<String> {
+        group
+            .iter()
+            .map(|&i| {
+                let c = &self.sessions[i].read(cx).config;
+                if c.backend == BackendKind::Kagent { c.kagent_agent.clone() } else { c.name.clone() }
+            })
+            .collect()
+    }
+
+    /// Suggestions for what's typed in the composer: agents after `@` or `/add `, else commands.
+    fn hints(&self, cx: &App) -> Vec<commands::Hint> {
+        let Some(sel) = self.selected else { return Vec::new() };
+        let group = self.members(sel, cx);
+        let names = self.member_names(&group, cx);
+        let typed = self.prompt.read(cx).value().to_string();
+        let available: &[String] = match &self.form.agents {
+            AgentList::Loaded(list) if self.sessions[sel].read(cx).config.backend == BackendKind::Kagent => list,
+            _ => &[],
+        };
+        commands::hints(&typed, &names, available)
+    }
+
+    /// Tab takes the first suggestion.
+    fn accept_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let hints = self.hints(cx);
+        log::debug!("tab: {} suggestion(s)", hints.len());
+        let Some(first) = hints.into_iter().next() else { return false };
+        self.prompt.update(cx, |p, cx| p.set_value(first.insert, window, cx));
+        true
+    }
+
+    /// Brings `agent` into the selected session's conversation, as a new kagent session.
+    fn add_member(&mut self, agent: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected else { return };
+        let base = self.sessions[sel].read(cx).config.clone();
+        if base.backend != BackendKind::Kagent {
+            self.sessions[sel].update(cx, |s, cx| s.note("Only kagent conversations can bring in other agents.".into(), cx));
+            return;
+        }
+        let group = self.members(sel, cx);
+        let names = self.member_names(&group, cx);
+        if let Some(pos) = names.iter().position(|n| *n == agent) {
+            self.select(group[pos], window, cx);
+            return;
+        }
+        let short = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
+        // A conversation still named after its agents is renamed to include the new one.
+        let auto = names.iter().map(|n| short(n)).collect::<Vec<_>>().join(" + ");
+        let name = if base.name == auto { format!("{auto} + {}", short(&agent)) } else { base.name.clone() };
+        let conversation = base.conversation.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        for &i in &group {
+            let (conversation, name) = (conversation.clone(), name.clone());
+            self.sessions[i].update(cx, |s, _| {
+                s.config.conversation = Some(conversation);
+                s.config.name = name;
+            });
+        }
+        let config = SessionConfig { name, kagent_agent: agent, resume: None, conversation: Some(conversation), ..base };
+        let session = self.add_session(config, cx);
+        session.update(cx, |s, cx| s.start(cx));
+        self.adding = false;
+        self.save(cx);
+        self.select(self.sessions.len() - 1, window, cx);
+    }
+
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.sessions.len() {
             return;
         }
+        let switching = self.selected.is_none_or(|sel| !self.members(sel, cx).contains(&ix));
         self.selected = Some(ix);
         self.composing = false;
-        self.sessions[ix].update(cx, |s, _| {
-            s.unread = false;
-            s.scroll.scroll_to_bottom();
-        });
+        self.scheduling = false;
+        if switching {
+            self.adding = false;
+        }
+        for i in self.members(ix, cx) {
+            self.sessions[i].update(cx, |s, _| s.unread = false);
+        }
+        self.sessions[ix].update(cx, |s, _| s.scroll.scroll_to_bottom());
         window.focus(&self.prompt.focus_handle(cx), cx);
         cx.notify();
     }
 
     fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
+        self.scheduling = false;
         self.form.error = None;
         if self.form.backend == BackendKind::Kagent {
             self.refresh_agents(cx);
@@ -567,6 +729,7 @@ impl Fleet {
             resume: None,
             kagent_url: text(&f.kagent_url, cx),
             kagent_agent: String::new(),
+            conversation: None,
         };
         let mut configs = Vec::new();
         if base.backend == BackendKind::Kagent {
@@ -580,26 +743,31 @@ impl Fleet {
                 cx.notify();
                 return;
             }
+            // Several agents make one conversation, named once for all of them.
             let named = !text(&f.name, cx).is_empty();
-            let several = agents.len() > 1;
+            let short = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
+            let title = if named { name.clone() } else { agents.iter().map(|a| short(a)).collect::<Vec<_>>().join(" + ") };
+            let conversation = (agents.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
             for agent in agents {
-                let short = agent.rsplit('/').next().unwrap_or(&agent).to_owned();
-                let name = match (named, several) {
-                    (true, false) => name.clone(),
-                    (true, true) => format!("{name}-{short}"),
-                    (false, _) => short,
-                };
-                configs.push(SessionConfig { name, kagent_agent: agent, ..base.clone() });
+                configs.push(SessionConfig {
+                    name: title.clone(),
+                    kagent_agent: agent,
+                    conversation: conversation.clone(),
+                    ..base.clone()
+                });
             }
         } else {
             configs.push(base);
         }
         let first = f.first_prompt.read(cx).value().trim().to_owned();
-        for config in configs {
+        let count = configs.len();
+        for (n, config) in configs.into_iter().enumerate() {
+            // In a conversation the first prompt goes to its first agent; @name picks another.
+            let send = !first.is_empty() && (n == 0 || config.conversation.is_none());
             let session = self.add_session(config, cx);
             session.update(cx, |s, cx| {
                 s.start(cx);
-                if !first.is_empty() {
+                if send {
                     s.send_prompt(first.clone(), cx);
                 }
             });
@@ -607,7 +775,7 @@ impl Fleet {
         self.form.name.update(cx, |i, cx| i.set_value("", window, cx));
         self.form.first_prompt.update(cx, |i, cx| i.set_value("", window, cx));
         self.save(cx);
-        self.select(self.sessions.len() - 1, window, cx);
+        self.select(self.sessions.len() - count, window, cx);
     }
 
     fn remove_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -624,12 +792,41 @@ impl Fleet {
     }
 
     fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.prompt.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        let line = self.prompt.read(cx).value().trim().to_owned();
+        if line.is_empty() {
             return;
         }
-        let Some(session) = self.current().cloned() else { return };
-        session.update(cx, |s, cx| s.send_prompt(text, cx));
+        let Some(sel) = self.selected else { return };
+        let group = self.members(sel, cx);
+        let names = self.member_names(&group, cx);
+        let current = group.iter().position(|&i| i == sel).unwrap_or(0);
+        match commands::parse(&line, &names, current) {
+            Parsed::Send { to, text } => {
+                if text.is_empty() {
+                    return;
+                }
+                // Whoever was addressed stays the one you're talking to.
+                let ix = to.map_or(sel, |m| group[m]);
+                self.selected = Some(ix);
+                self.sessions[ix].update(cx, |s, cx| s.send_prompt(text, cx));
+            }
+            Parsed::Add(agent) if agent.is_empty() => {
+                self.adding = true;
+                self.refresh_agents(cx);
+            }
+            Parsed::Add(agent) => self.add_member(agent, window, cx),
+            Parsed::Schedule { to, prompt } => {
+                let agent = names[to.unwrap_or(current)].clone();
+                self.open_schedules(Some(agent), Some(prompt), window, cx);
+            }
+            Parsed::Unknown(name) => {
+                // Keep the line so it can be fixed.
+                self.sessions[sel].update(cx, |s, cx| {
+                    s.note(format!("No agent in this conversation has /{name}. Type / to see the commands."), cx)
+                });
+                return;
+            }
+        }
         self.prompt.update(cx, |i, cx| i.set_value("", window, cx));
     }
 
@@ -638,16 +835,26 @@ impl Fleet {
     }
 
     fn on_next(&mut self, _: &NextSession, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sessions.is_empty() {
-            let ix = self.selected.map_or(0, |i| (i + 1) % self.sessions.len());
+        let leads = self.leads(cx);
+        if !leads.is_empty() {
+            let pos = self.selected.and_then(|sel| {
+                let group = self.members(sel, cx);
+                leads.iter().position(|l| group.contains(l))
+            });
+            let ix = leads[pos.map_or(0, |p| (p + 1) % leads.len())];
             self.select(ix, window, cx);
         }
     }
 
     fn on_prev(&mut self, _: &PrevSession, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.sessions.is_empty() {
-            let n = self.sessions.len();
-            let ix = self.selected.map_or(0, |i| (i + n - 1) % n);
+        let leads = self.leads(cx);
+        if !leads.is_empty() {
+            let n = leads.len();
+            let pos = self.selected.and_then(|sel| {
+                let group = self.members(sel, cx);
+                leads.iter().position(|l| group.contains(l))
+            });
+            let ix = leads[pos.map_or(0, |p| (p + n - 1) % n)];
             self.select(ix, window, cx);
         }
     }
@@ -722,6 +929,17 @@ fn status_color(status: Status) -> Rgba {
     }
 }
 
+/// Which status a conversation shows: the one that most needs you.
+fn status_rank(status: Status) -> u8 {
+    match status {
+        Status::NeedsInput => 4,
+        Status::Error => 3,
+        Status::Working => 2,
+        Status::Idle => 1,
+        Status::Stopped => 0,
+    }
+}
+
 fn dot(color: Rgba) -> gpui::Div {
     div().size(px(8.)).rounded_full().bg(color).flex_none()
 }
@@ -753,28 +971,40 @@ impl Fleet {
         let mut running = 0;
         let mut waiting = 0;
         let mut total_cost = 0.0;
-        let cards: Vec<AnyElement> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(ix, entity)| {
-                let s = entity.read(cx);
-                if s.is_running() {
-                    running += 1;
-                }
-                if s.status == Status::NeedsInput {
-                    waiting += 1;
-                }
-                total_cost += s.cost_usd;
-                let selected = self.selected == Some(ix) && !self.composing;
+        for entity in &self.sessions {
+            let s = entity.read(cx);
+            if s.is_running() {
+                running += 1;
+            }
+            if s.status == Status::NeedsInput {
+                waiting += 1;
+            }
+            total_cost += s.cost_usd;
+        }
+        let leads = self.leads(cx);
+        let conversations = leads.len();
+        // One card per conversation: its agents, and the status that most needs you.
+        let cards: Vec<AnyElement> = leads
+            .into_iter()
+            .map(|ix| {
+                let group = self.members(ix, cx);
+                let s = self.sessions[ix].read(cx);
+                let all: Vec<&Session> = group.iter().map(|&i| self.sessions[i].read(cx)).collect();
+                let selected =
+                    !self.composing && !self.scheduling && self.selected.is_some_and(|sel| group.contains(&sel));
+                let status = all.iter().map(|m| m.status).max_by_key(|st| status_rank(*st)).unwrap_or(s.status);
+                let unread = all.iter().any(|m| m.unread);
+                let last = all.iter().map(|m| m.last_activity).max().unwrap_or(s.last_activity);
                 let subtitle = match s.config.backend {
-                    BackendKind::Kagent => s.config.kagent_agent.clone(),
+                    BackendKind::Kagent => all.iter().map(|m| m.config.kagent_agent.as_str()).collect::<Vec<_>>().join(", "),
                     _ => s.config.cwd.clone(),
                 };
-                let status_text = match s.status {
-                    Status::Working => format!("working · {}", ago(s.last_activity.elapsed())),
+                let status_text = match status {
+                    Status::Working => format!("working · {}", ago(last.elapsed())),
                     other => other.label().to_owned(),
                 };
+                // Back to whichever agent you last talked to there.
+                let target = self.selected.filter(|sel| group.contains(sel)).unwrap_or(ix);
                 div()
                     .id(("session", ix))
                     .min_w(px(0.))
@@ -785,7 +1015,7 @@ impl Fleet {
                     .cursor_pointer()
                     .bg(if selected { theme::selected_bg() } else { theme::sidebar_bg() })
                     .hover(|st| st.bg(theme::hover_bg()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(ix, window, cx)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(target, window, cx)))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -794,14 +1024,14 @@ impl Fleet {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(dot(status_color(s.status)))
+                            .child(dot(status_color(status)))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
                                     .text_sm()
-                                    .font_weight(if s.unread && !selected { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                    .font_weight(if unread && !selected { FontWeight::BOLD } else { FontWeight::MEDIUM })
                                     .child(s.config.name.clone()),
                             )
                             .child(
@@ -821,7 +1051,7 @@ impl Fleet {
                             .gap_2()
                             .text_xs()
                             .text_color(theme::text_faint())
-                            .child(div().flex_none().text_color(status_color(s.status)).child(status_text))
+                            .child(div().flex_none().text_color(status_color(status)).child(status_text))
                             .child(div().flex_1().min_w(px(0.)).truncate().child(subtitle)),
                     )
                     .into_any_element()
@@ -859,8 +1089,7 @@ impl Fleet {
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format!(
-                        "{} sessions · {running} running · {waiting} need you · {}",
-                        self.sessions.len(),
+                        "{conversations} conversations · {running} running · {waiting} need you · {}",
                         cost(total_cost)
                     )),
             )
@@ -875,6 +1104,21 @@ impl Fleet {
                     .flex_col()
                     .gap_1()
                     .children(cards),
+            )
+            .child(
+                div().px_2().py_2().border_t_1().border_color(theme::border()).child(
+                    div()
+                        .id("schedules")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .bg(if self.scheduling { theme::selected_bg() } else { theme::sidebar_bg() })
+                        .hover(|st| st.bg(theme::hover_bg()))
+                        .child("Schedules")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_schedules(None, None, window, cx))),
+                ),
             )
             // Sign-in sits at the very bottom. Settings (⌘,) and shortcuts (⌘/) are in the app menu.
             .when(self.auth_configured, |d| d.child(self.render_account(cx)))
@@ -1174,12 +1418,53 @@ impl Fleet {
     }
 
     fn render_session(&self, session: &Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Entries first: rendering them needs `cx`, which the read below then borrows.
-        let sid = session.entity_id().as_u64();
-        let entries: Vec<AnyElement> = session.update(cx, |s, cx| {
-            s.transcript.iter().enumerate().map(|(ix, e)| render_entry(sid, ix, e, window, cx)).collect()
-        });
+        // The conversation's agents, each its own session; one transcript, merged by time.
+        let group: Vec<usize> = self.selected.map(|sel| self.members(sel, cx)).unwrap_or_default();
+        let names = self.member_names(&group, cx);
+        let shorts: Vec<String> = names.iter().map(|n| n.rsplit('/').next().unwrap_or(n).to_owned()).collect();
+        let several = group.len() > 1;
+
+        // Entries first: rendering them needs `cx`, which the reads below then borrow.
+        let mut timed: Vec<(SystemTime, usize, usize, bool, AnyElement)> = Vec::new();
+        for (m, &i) in group.iter().enumerate() {
+            let member = self.sessions[i].clone();
+            let sid = member.entity_id().as_u64();
+            member.update(cx, |s, cx| {
+                for (ix, e) in s.transcript.iter().enumerate() {
+                    let at = s.times.get(ix).copied().unwrap_or(SystemTime::UNIX_EPOCH);
+                    timed.push((at, m, ix, matches!(e, Entry::User(_)), render_entry(sid, ix, e, window, cx)));
+                }
+            });
+        }
+        if several {
+            timed.sort_by_key(|(at, m, ix, ..)| (*at, *m, *ix));
+        }
+        let mut entries: Vec<AnyElement> = Vec::with_capacity(timed.len());
+        let mut last = None;
+        for (_, m, _, user, element) in timed {
+            // Say who's speaking whenever it changes.
+            if several && last != Some((m, user)) {
+                let who = if user { format!("You → {}", shorts[m]) } else { shorts[m].clone() };
+                entries.push(
+                    div()
+                        .flex()
+                        .when(user, |d| d.justify_end())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_faint())
+                        .child(who)
+                        .into_any_element(),
+                );
+            }
+            last = Some((m, user));
+            entries.push(element);
+        }
+        let empty = entries.is_empty();
+        let chips: Vec<(usize, String, Status)> =
+            group.iter().zip(&shorts).map(|(&i, short)| (i, short.clone(), self.sessions[i].read(cx).status)).collect();
+        let hints = self.hints(cx);
         let s = session.read(cx);
+        let kagent = s.config.backend == BackendKind::Kagent;
         let running = s.is_running();
         let meta = [
             Some(s.config.backend.label().to_owned()),
@@ -1254,7 +1539,7 @@ impl Fleet {
                     .flex_col()
                     .gap_3()
                     .children(entries)
-                    .when(s.transcript.is_empty(), |d| {
+                    .when(empty, |d| {
                         d.child(div().text_color(theme::text_faint()).child("No messages yet. Say hello below."))
                     }),
             );
@@ -1312,6 +1597,101 @@ impl Fleet {
                 )
         });
 
+        // The agents in this conversation: pick who you're talking to, or bring in another.
+        let agents_row = kagent.then(|| {
+            let mut row = div()
+                .px_5()
+                .py_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme::border())
+                .child(div().text_xs().text_color(theme::text_muted()).child(if several { "Talking to" } else { "Agent" }));
+            for (ix, short, status) in chips {
+                row = row.child(
+                    chip(SharedString::from(format!("member-{ix}")), short, Some(ix) == self.selected)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(status_color(status)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(ix, window, cx))),
+                );
+            }
+            row.child(chip("add-agent", "+ Add agent", self.adding).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.adding = !this.adding;
+                if this.adding {
+                    this.refresh_agents(cx);
+                }
+                cx.notify();
+            })))
+        });
+        let picker = (kagent && self.adding).then(|| {
+            let row = div()
+                .px_5()
+                .py_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme::border())
+                .text_sm()
+                .text_color(theme::text_muted());
+            match &self.form.agents {
+                AgentList::Loading => row.child("Asking kagent for its agents…"),
+                AgentList::Failed(e) => row.child(format!("Couldn't list agents ({e}). Type /add namespace/name instead.")),
+                AgentList::Loaded(list) => {
+                    let others: Vec<String> = list.iter().filter(|a| !names.contains(a)).cloned().collect();
+                    if others.is_empty() {
+                        return row.child("Every agent is already in this conversation.");
+                    }
+                    row.child("Add:").children(others.into_iter().map(|a| {
+                        let pick = a.clone();
+                        chip(SharedString::from(format!("pick-{a}")), a, false).on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| this.add_member(pick.clone(), window, cx),
+                        ))
+                    }))
+                }
+            }
+        });
+        // While a slash command is being typed: the ones that fit, click to fill one in.
+        let hint_list = (!hints.is_empty()).then(|| {
+            div()
+                .mx_5()
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::panel_bg())
+                .flex()
+                .flex_col()
+                .children(hints.into_iter().enumerate().map(|(i, h)| {
+                    let insert = h.insert.clone();
+                    div()
+                        .id(("hint", i))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(theme::hover_bg()))
+                        .flex()
+                        .gap_3()
+                        .items_center()
+                        .child(div().flex_none().font_family(theme::mono()).child(h.usage))
+                        .child(div().flex_1().min_w(px(0.)).truncate().text_color(theme::text_muted()).child(h.description))
+                        .when_some(h.agent, |d, a| d.child(div().flex_none().text_xs().text_color(theme::text_faint()).child(a)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.prompt.update(cx, |p, cx| p.set_value(insert.clone(), window, cx));
+                            window.focus(&this.prompt.focus_handle(cx), cx);
+                        }))
+                }))
+        });
+        // An agent here tried to use GitHub before you linked it: offer to link, right here.
+        let (resume, agent) = (s.config.resume.clone(), s.config.kagent_agent.clone());
+        let github = self.render_github_prompt(resume, agent, cx);
+
         let composer = div()
             .px_5()
             .pb_4()
@@ -1329,8 +1709,12 @@ impl Fleet {
             .flex()
             .flex_col()
             .child(header)
+            .children(agents_row)
+            .children(picker)
             .child(transcript)
             .children(permission)
+            .children(hint_list)
+            .children(github)
             .child(composer)
     }
 }
@@ -1508,8 +1892,9 @@ fn relative_w() -> gpui::DefiniteLength {
 
 impl Render for Fleet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main: AnyElement = match (self.composing, self.current().cloned()) {
-            (false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),
+        let main: AnyElement = match (self.scheduling, self.composing, self.current().cloned()) {
+            (true, ..) => self.render_schedules(cx).into_any_element(),
+            (false, false, Some(session)) => self.render_session(&session, window, cx).into_any_element(),
             _ => self.render_composer(cx).into_any_element(),
         };
         div()

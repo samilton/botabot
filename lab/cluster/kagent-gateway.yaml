@@ -33,6 +33,8 @@ spec:
     - matches:
         - path: {type: PathPrefix, value: /agents/}
         - path: {type: PathPrefix, value: /mcp}
+        # Scheduled runs, over gRPC-Web (HTTP/1.1); kagent strips the /api prefix.
+        - path: {type: PathPrefix, value: /api/kagent.api.v1.ScheduledRunService/}
       backendRefs:
         - name: kagent-controller
           namespace: kagent
@@ -40,6 +42,11 @@ spec:
       timeouts:
         # Agent turns stream for minutes.
         request: 0s
+    # Linking GitHub (git-broker): same Entra sign-in and role check as the rest of this route.
+    - matches:
+        - path: {type: PathPrefix, value: /github/}
+      backendRefs:
+        - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}
 ---
 # Lets the route in agentgateway-system send traffic to the controller's Service in kagent.
 apiVersion: gateway.networking.k8s.io/v1beta1
@@ -56,3 +63,20 @@ spec:
     - group: ""
       kind: Service
       name: kagent-controller
+---
+# GitHub's sign-in redirect lands here. It is deliberately outside the Entra policy (that policy
+# is attached to the `kagent` route): a browser redirect carries no token. git-broker accepts it
+# only with a single-use, short-lived state tied to whoever started the link, plus PKCE.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: github-callback
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+    - name: kagent
+  rules:
+    - matches:
+        - {method: GET, path: {type: Exact, value: /github/callback}}
+      backendRefs:
+        - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}

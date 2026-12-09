@@ -189,14 +189,26 @@ pub fn load_transcript(cwd: &str, id: &str, limit: usize) -> Vec<Entry> {
 }
 
 /// Rebuilds transcript entries from replayed events (most recent `limit`).
+#[cfg(test)]
 pub fn entries_from_events(events: Vec<SessionEvent>, limit: usize) -> Vec<Entry> {
-    let mut entries = Vec::new();
+    timed_entries_from_events(events, limit).into_iter().map(|(_, e)| e).collect()
+}
+
+/// Like [`entries_from_events`], with when each entry happened (from `At` events; the
+/// epoch when the history carries no times).
+pub fn timed_entries_from_events(events: Vec<SessionEvent>, limit: usize) -> Vec<(SystemTime, Entry)> {
+    let (mut entries, mut times) = (Vec::new(), Vec::new());
+    let mut now = SystemTime::UNIX_EPOCH;
     for ev in events {
+        if let SessionEvent::At(t) = ev {
+            now = t;
+            continue;
+        }
         replay(&mut entries, ev);
+        times.resize(entries.len(), now);
     }
     let skip = entries.len().saturating_sub(limit);
-    entries.drain(..skip);
-    entries
+    times.into_iter().zip(entries).skip(skip).collect()
 }
 
 /// Adds one replayed event to a transcript, the way a live session would show it.

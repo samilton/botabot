@@ -66,6 +66,11 @@ spec:
             matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
         - podSelector:
             matchLabels: {app: whoami-mcp}
+        # git-broker asks kagent who owns a session, with that session's own token.
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: git-broker}
+          podSelector:
+            matchLabels: {app: git-broker}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: ate-system}
         - ipBlock: {cidr: ${NODE_CIDR}}

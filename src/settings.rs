@@ -72,6 +72,16 @@ pub fn open(cx: &mut App) {
 enum Tab {
     General,
     Server,
+    GitHub,
+}
+
+/// Your GitHub links on the lab's git-broker (see github_view.rs: you're asked to link the first
+/// time an agent needs it).
+enum GitHubLinks {
+    Idle,
+    Loading,
+    Loaded(Vec<crate::backend::github_link::OrgLink>),
+    Failed(String),
 }
 
 enum ServerStatus {
@@ -83,6 +93,7 @@ enum ServerStatus {
 
 pub struct SettingsView {
     tab: Tab,
+    github: GitHubLinks,
     server_url: Entity<InputState>,
     status: ServerStatus,
 }
@@ -97,11 +108,91 @@ impl SettingsView {
             }
             input
         });
-        let mut this = Self { tab: Tab::General, server_url, status: ServerStatus::NotSignedIn };
+        let mut this = Self { tab: Tab::General, github: GitHubLinks::Idle, server_url, status: ServerStatus::NotSignedIn };
         if let (Some(url), Some(_)) = (saved, auth::account()) {
             this.refresh(url, cx);
         }
         this
+    }
+
+    /// The kagent gateway the fleet used last: the broker sits behind it.
+    fn kagent_url() -> Option<String> {
+        store::load().iter().rev().map(|c| c.kagent_url.trim().to_owned()).find(|u| !u.is_empty())
+    }
+
+    fn refresh_github(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = Self::kagent_url() else {
+            self.github = GitHubLinks::Failed("No kagent sessions yet, so there's no GitHub to link.".into());
+            return;
+        };
+        self.github = GitHubLinks::Loading;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::backend::github_link::status(&url) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.github = match result {
+                    Ok(s) => GitHubLinks::Loaded(s.orgs),
+                    Err(e) => GitHubLinks::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn unlink_github(&mut self, org: String, cx: &mut Context<Self>) {
+        let Some(url) = Self::kagent_url() else { return };
+        self.github = GitHubLinks::Loading;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::backend::github_link::unlink(&url, &org) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.refresh_github(cx),
+                    Err(e) => this.github = GitHubLinks::Failed(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_github(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |t: String| div().text_xs().text_color(theme::text_muted()).child(t);
+        let body: AnyElement = match &self.github {
+            GitHubLinks::Idle | GitHubLinks::Loading => note("Checking…".into()).into_any_element(),
+            GitHubLinks::Failed(e) => note(e.clone()).into_any_element(),
+            GitHubLinks::Loaded(orgs) if orgs.is_empty() => note("No GitHub organizations are set up on this kagent.".into()).into_any_element(),
+            GitHubLinks::Loaded(orgs) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(orgs.iter().map(|o| {
+                    let org = o.org.clone();
+                    let row = div().flex().items_center().gap_3().child(div().w(px(200.)).child(o.org.clone()));
+                    if o.linked {
+                        row.child(div().flex_1().text_color(theme::green()).child(format!("linked as @{}", o.login.clone().unwrap_or_default())))
+                            .child(chip(SharedString::from(format!("unlink-{org}")), "Unlink", false).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.unlink_github(org.clone(), cx),
+                            )))
+                    } else {
+                        row.child(div().flex_1().text_color(theme::text_muted()).child("not linked"))
+                    }
+                }))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(560.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("GitHub"))
+            .child(note(
+                "Coding agents use GitHub as you: your permissions, your name on commits and pull requests. \
+                 You're asked to link an organization the first time an agent needs it; the GitHub token stays \
+                 in the cluster, never on this Mac or with an agent. Unlink revokes it."
+                    .into(),
+            ))
+            .child(div().pt_2().child(body))
     }
 
     /// Asks the server who we are, with the token we already hold.
@@ -261,10 +352,13 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = [(Tab::General, "General"), (Tab::Server, "Server")].into_iter().map(|(tab, label)| {
+        let tabs = [(Tab::General, "General"), (Tab::Server, "Server"), (Tab::GitHub, "GitHub")].into_iter().map(|(tab, label)| {
             chip(SharedString::from(format!("tab-{label}")), label, self.tab == tab).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.tab = tab;
+                    if tab == Tab::GitHub {
+                        this.refresh_github(cx);
+                    }
                     cx.notify();
                 },
             ))
@@ -272,6 +366,7 @@ impl Render for SettingsView {
         let page: AnyElement = match self.tab {
             Tab::General => self.render_general(cx).into_any_element(),
             Tab::Server => self.render_server(cx).into_any_element(),
+            Tab::GitHub => self.render_github(cx).into_any_element(),
         };
         div()
             .size_full()
