@@ -63,7 +63,9 @@ metadata:
 data:
   # What each org's token may do. Leave out workflows, administration and secrets: agents
   # mustn't change CI or repository settings.
-  PERMISSIONS: '{"contents":"write","pull_requests":"write","metadata":"read"}'
+  # Read-only: the App's own identity never writes. Writes go through git-broker, as a person
+  # with their own GitHub user token (which still needs the App's write permissions to exist).
+  PERMISSIONS: '{"contents":"read","metadata":"read"}'
   # Optional: narrow a token below the App's installation, e.g. '["adaptabot"]'. Empty = every
   # repository the App is installed on in that org.
   REPOSITORIES_ELEVATD: ''
