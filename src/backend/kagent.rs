@@ -840,6 +840,41 @@ mod tests {
         assert!(!entries.is_empty());
     }
 
+    /// The whole loop as the signed-in person: a real turn, then the session in their list,
+    /// then its transcript restored.
+    /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=ns/name cargo test -- --ignored live_roundtrip`
+    #[test]
+    #[ignore]
+    fn live_roundtrip() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (url, agent_ref) = (var("BOTABOT_LIVE_KAGENT"), var("BOTABOT_LIVE_AGENT"));
+        let (ns, name) = agent_ref.split_once('/').unwrap();
+        let target = Target { base: base_url(&url).to_owned(), ns: ns.into(), name: name.into() };
+        let token = bearer(&agent_ref).unwrap();
+        let body = rpc("SendMessage", json!({
+            "message": {"role": "ROLE_USER", "messageId": uuid::Uuid::new_v4().to_string(),
+                        "parts": [{"text": "Round-trip check from Botabot: reply with just the word ready."}]},
+            "configuration": {"blocking": true}}));
+        let mut resp = post(&target.endpoint(Proto::V1), &body, false, token.as_deref(), Proto::V1).unwrap();
+        let reply: Value = resp.body_mut().read_json().unwrap();
+        let context = reply.pointer("/result/task/contextId").and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("no task in reply: {reply}")).to_owned();
+        println!("TURN session {context}, state {}", reply.pointer("/result/task/status/state").unwrap_or(&Value::Null));
+
+        let listed = list_sessions(&url, &agent_ref).unwrap();
+        let mine = listed.iter().find(|s| s.id == context).expect("the new session is in my list");
+        println!("LISTED {} sessions; this one: {:?}, {} turns", listed.len(), mine.title, mine.turns);
+
+        let config = SessionConfig { kagent_url: url, kagent_agent: agent_ref, resume: Some(context), ..Default::default() };
+        let entries = crate::history::entries_from_events(load_history(&config).unwrap(), 400);
+        use crate::session::Entry;
+        let users = entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+        let replies: Vec<&String> = entries.iter().filter_map(|e| if let Entry::Assistant(t) = e { Some(t) } else { None }).collect();
+        println!("RESTORED {} entries: {users} prompt(s), reply {:?}", entries.len(), replies.last());
+        assert_eq!(users, 1);
+        assert!(!replies.is_empty());
+    }
+
     /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=ns/name cargo test -- --ignored live_sessions`
     #[test]
     #[ignore]
