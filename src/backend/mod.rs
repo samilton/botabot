@@ -7,6 +7,7 @@
 
 pub mod kagent;
 pub mod schedules;
+pub mod github_link;
 pub mod stream_json;
 
 use serde::{Deserialize, Serialize};

@@ -19,6 +19,8 @@ use crate::{auth, store, theme};
 
 #[path = "schedules_view.rs"]
 mod schedules_view;
+#[path = "github_view.rs"]
+mod github_view;
 
 actions!(fleet, [NewSession, NextSession, PrevSession, InterruptSession, Quit, OpenSettings, ShowShortcuts]);
 
@@ -96,6 +98,7 @@ pub struct Fleet {
     /// The Schedules page is showing (instead of a session or the form).
     scheduling: bool,
     board: schedules_view::Board,
+    github: github_view::Links,
     _past_task: Option<Task<()>>,
     _agents_task: Option<Task<()>>,
     kagent_past: KagentPast,
@@ -235,6 +238,7 @@ impl Fleet {
             adding: false,
             scheduling: false,
             board,
+            github: github_view::Links::default(),
             _past_task: None,
             _agents_task: None,
             kagent_past: KagentPast::Idle,
@@ -252,6 +256,9 @@ impl Fleet {
             fleet.add_session(config, cx);
         }
         fleet.refresh_past(cx);
+        if fleet.account.is_some() {
+            fleet.refresh_github(cx);
+        }
         if fleet.sessions.is_empty() {
             fleet.open_composer(window, cx);
         } else {
@@ -406,7 +413,10 @@ impl Fleet {
             let _ = this.update(cx, |this, cx| {
                 this.signing_in = false;
                 match result {
-                    Ok(acct) => this.account = Some(acct),
+                    Ok(acct) => {
+                        this.account = Some(acct);
+                        this.refresh_github(cx);
+                    }
                     Err(e) => this.auth_error = Some(format!("{e:#}")),
                 }
                 cx.notify();
@@ -516,6 +526,7 @@ impl Fleet {
             .gap_1()
             .child(div().text_xs().text_color(theme::text_muted()).child("kagent identity"))
             .child(body)
+            .when(self.account.is_some() && !self.signing_in, |d| d.child(self.render_github(cx)))
             .when_some(self.auth_error.clone(), |d, e| {
                 d.child(div().text_xs().text_color(theme::red()).child(truncate(&e, 300)))
             })
