@@ -124,6 +124,9 @@ sudo systemctl enable --now pf-kagent-controller pf-agentgateway-admin
 sudo tailscale serve --bg --http=8083 http://127.0.0.1:18083 >/dev/null
 sudo tailscale serve --http=8080 off 2>/dev/null || true
 sudo tailscale serve --bg --http=15000 http://127.0.0.1:15001 >/dev/null
+# GitHub's sign-in redirect for git-broker, over HTTPS with the tailnet's certificate: only this
+# one path is served on 443 (register https://<vm>.<tailnet>.ts.net/github/callback in the App).
+sudo tailscale serve --bg --https=443 --set-path=/github/callback http://127.0.0.1:18083/github/callback >/dev/null
 sudo tailscale serve status
 REMOTE
   ;;

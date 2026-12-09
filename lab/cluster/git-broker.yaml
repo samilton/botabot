@@ -5,6 +5,7 @@
 #   ISSUER    https://login.microsoftonline.com/<tenant>/v2.0
 #   JWKS_URI  https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
 #   AUDIENCE  the Botabot server API's client ID
+#   CALLBACK_URL  https://<vm>.<tailnet>.ts.net/github/callback, the App's registered callback URL
 #
 # Each organization's GitHub App gives the broker its client ID and a client secret (made by the
 # App's owner, loaded from their own machine; see lab/cluster/README.md):
@@ -64,7 +65,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: broker
-          image: botabot/git-broker:0.3
+          image: botabot/git-broker:0.5
           imagePullPolicy: Never
           ports:
             - {name: http, containerPort: 8080}
@@ -73,6 +74,7 @@ spec:
             - {name: ENTRA_ISSUER, value: "${ISSUER}"}
             - {name: ENTRA_JWKS_URI, value: "${JWKS_URI}"}
             - {name: ENTRA_AUDIENCE, value: "${AUDIENCE}"}
+            - {name: CALLBACK_URL, value: "${CALLBACK_URL}"}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
           securityContext:

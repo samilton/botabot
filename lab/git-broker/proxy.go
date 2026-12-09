@@ -39,8 +39,10 @@ func (b *Broker) who(w http.ResponseWriter, r *http.Request, orgName string) (*O
 	}
 	link, err := b.token(r.Context(), o.Creator, org)
 	if err != nil {
-		reason := "GitHub isn't linked for " + org.Name + ": the person needs to link it in Botabot"
-		if !errors.Is(err, errNotLinked) {
+		reason := "GitHub isn't linked for " + org.Name + ": Botabot will ask the person to link it; try again after they have"
+		if errors.Is(err, errNotLinked) {
+			b.needs.add(o.Creator, org.Name, o.Session, o.Agent)
+		} else {
 			reason = "couldn't get the person's GitHub access: " + err.Error()
 		}
 		b.audit(r, o, "decision", "deny", "reason", reason, "org", org.Name)

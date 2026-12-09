@@ -36,11 +36,14 @@ type Broker struct {
 	owners  *ownerCache
 	entra   *EntraVerifier
 	links   *linkTable
+	needs   *needTable
 	http    *http.Client
 	log     *slog.Logger
 	actorHd string
 	saToken string // the broker's own kagent credential (audience kagent-invocation)
 	issuer  string // Entra issuer: sessions count only if their creator signed in with it
+	// Where GitHub sends the browser after sign-in (registered as the App's callback URL).
+	callback string
 }
 
 type Org struct {
@@ -56,11 +59,13 @@ func main() {
 		orgs:      loadOrgs(env("APPS_DIR", "/etc/git-broker/apps"), log),
 		owners:    newOwnerCache(),
 		links:     newLinkTable(),
+		needs:     newNeedTable(),
 		http:      &http.Client{Timeout: 5 * time.Minute},
 		log:       log,
 		actorHd:   env("ACTOR_HEADER", "X-Botabot-Actor"),
 		saToken:   env("KAGENT_TOKEN_FILE", "/var/run/secrets/kagent/token"),
 		issuer:    os.Getenv("ENTRA_ISSUER"),
+		callback:  os.Getenv("CALLBACK_URL"),
 	}
 	store, err := NewStore(env("STORE_NAMESPACE", ""))
 	if err != nil {
@@ -78,7 +83,10 @@ func main() {
 	// Person-facing, through the Entra-protected kagent gateway.
 	mux.HandleFunc("GET /github/status", b.handleStatus)
 	mux.HandleFunc("POST /github/link/{org}", b.handleLinkStart)
+	mux.HandleFunc("POST /github/link/{org}/web", b.handleLinkWeb)
 	mux.HandleFunc("POST /github/link/{org}/poll", b.handleLinkPoll)
+	// GitHub's redirect: no Entra token (a browser redirect has none); guarded by single-use state.
+	mux.HandleFunc("GET /github/callback", b.handleCallback)
 	mux.HandleFunc("POST /github/unlink/{org}", b.handleUnlink)
 	// Sandbox-facing, through the git gateway.
 	mux.HandleFunc("GET /whoami", b.handleWhoami)

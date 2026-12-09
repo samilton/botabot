@@ -256,9 +256,6 @@ impl Fleet {
             fleet.add_session(config, cx);
         }
         fleet.refresh_past(cx);
-        if fleet.account.is_some() {
-            fleet.refresh_github(cx);
-        }
         if fleet.sessions.is_empty() {
             fleet.open_composer(window, cx);
         } else {
@@ -282,7 +279,10 @@ impl Fleet {
             }
             s
         });
-        self._subs.push(cx.observe(&session, |_, _, cx| cx.notify()));
+        self._subs.push(cx.observe(&session, |this, s, cx| {
+            this.watch_turns(&s, cx);
+            cx.notify()
+        }));
         self._subs.push(cx.subscribe(&session, |this, _, _: &crate::session::ConfigChanged, cx| this.save(cx)));
         session.update(cx, |s, cx| s.load_history(cx));
         self.sessions.push(session.clone());
@@ -413,10 +413,7 @@ impl Fleet {
             let _ = this.update(cx, |this, cx| {
                 this.signing_in = false;
                 match result {
-                    Ok(acct) => {
-                        this.account = Some(acct);
-                        this.refresh_github(cx);
-                    }
+                    Ok(acct) => this.account = Some(acct),
                     Err(e) => this.auth_error = Some(format!("{e:#}")),
                 }
                 cx.notify();
@@ -526,7 +523,7 @@ impl Fleet {
             .gap_1()
             .child(div().text_xs().text_color(theme::text_muted()).child("kagent identity"))
             .child(body)
-            .when(self.account.is_some() && !self.signing_in, |d| d.child(self.render_github(cx)))
+
             .when_some(self.auth_error.clone(), |d, e| {
                 d.child(div().text_xs().text_color(theme::red()).child(truncate(&e, 300)))
             })
@@ -1691,6 +1688,9 @@ impl Fleet {
                         }))
                 }))
         });
+        // An agent here tried to use GitHub before you linked it: offer to link, right here.
+        let (resume, agent) = (s.config.resume.clone(), s.config.kagent_agent.clone());
+        let github = self.render_github_prompt(resume, agent, cx);
 
         let composer = div()
             .px_5()
@@ -1714,6 +1714,7 @@ impl Fleet {
             .child(transcript)
             .children(permission)
             .children(hint_list)
+            .children(github)
             .child(composer)
     }
 }

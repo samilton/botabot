@@ -1,8 +1,9 @@
 //! Linking a person's GitHub account to the lab's git-broker, so coding agents can use git and
 //! open pull requests as that person without ever holding their credentials.
 //!
-//! The broker runs GitHub's device flow itself: Botabot only shows the code and opens GitHub,
-//! and the GitHub token goes from GitHub straight to the broker. Every call carries the
+//! Linking is GitHub's browser sign-in: Botabot opens GitHub's authorize page, GitHub sends the
+//! browser back to the broker, and the broker redeems the code itself, so the GitHub token goes
+//! from GitHub straight to the broker. Every call carries the
 //! person's Entra sign-in, through the same gateway as kagent.
 
 use anyhow::{Context, anyhow};
@@ -17,10 +18,26 @@ pub struct OrgLink {
     pub login: Option<String>,
 }
 
+/// An agent of yours tried to use GitHub in `org` before you'd linked it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Need {
+    pub org: String,
+    /// The kagent session (A2A context id) that tried.
+    pub session: String,
+    /// namespace/name
+    pub agent: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub orgs: Vec<OrgLink>,
+    pub needed: Vec<Need>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Started {
     pub link_id: String,
-    pub user_code: String,
+    /// GitHub's authorize page, to open in the browser.
     pub verification_uri: String,
     pub interval_secs: u64,
 }
@@ -56,9 +73,17 @@ fn call(kagent_url: &str, method: &str, path: &str, body: Option<Value>) -> anyh
     Ok(value)
 }
 
-/// Which organizations can be linked, and which are.
-pub fn status(kagent_url: &str) -> anyhow::Result<Vec<OrgLink>> {
+/// Which organizations can be linked, which are, and which your agents asked for.
+pub fn status(kagent_url: &str) -> anyhow::Result<Status> {
     let v = call(kagent_url, "GET", "status", None)?;
+    let s = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let needed = v
+        .get("needed")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|n| Need { org: s(n, "org"), session: s(n, "session"), agent: s(n, "agent") })
+        .collect();
     let mut orgs: Vec<OrgLink> = v
         .get("orgs")
         .and_then(Value::as_array)
@@ -72,20 +97,21 @@ pub fn status(kagent_url: &str) -> anyhow::Result<Vec<OrgLink>> {
         .filter(|o| !o.org.is_empty())
         .collect();
     orgs.sort_by(|a, b| a.org.to_lowercase().cmp(&b.org.to_lowercase()));
-    Ok(orgs)
+    Ok(Status { orgs, needed })
 }
 
-pub fn start(kagent_url: &str, org: &str) -> anyhow::Result<Started> {
-    let v = call(kagent_url, "POST", &format!("link/{org}"), None)?;
+/// Starts GitHub's browser sign-in: open `verification_uri` (GitHub's authorize page). GitHub
+/// sends the browser back to the broker, which redeems the code itself.
+pub fn start_web(kagent_url: &str, org: &str) -> anyhow::Result<Started> {
+    let v = call(kagent_url, "POST", &format!("link/{org}/web"), None)?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
     let started = Started {
         link_id: s("link_id"),
-        user_code: s("user_code"),
-        verification_uri: s("verification_uri"),
-        interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(5).max(1),
+        verification_uri: s("authorize_url"),
+        interval_secs: v.get("interval").and_then(Value::as_u64).unwrap_or(2).max(1),
     };
-    if started.link_id.is_empty() || started.user_code.is_empty() {
-        return Err(anyhow!("the broker didn't return a code"));
+    if started.link_id.is_empty() || !started.verification_uri.starts_with("https://github.com/") {
+        return Err(anyhow!("the broker didn't return a GitHub sign-in page"));
     }
     Ok(started)
 }
@@ -96,6 +122,9 @@ pub fn poll(kagent_url: &str, org: &str, link_id: &str) -> anyhow::Result<Poll> 
         Some("linked") => Poll::Linked(v.get("login").and_then(Value::as_str).unwrap_or_default().to_owned()),
         Some("denied") => Poll::Denied,
         Some("pending") => Poll::Pending,
+        Some("error") => {
+            return Err(anyhow!("{}", v.get("error").and_then(Value::as_str).unwrap_or("linking failed")));
+        }
         _ => Poll::Expired,
     })
 }

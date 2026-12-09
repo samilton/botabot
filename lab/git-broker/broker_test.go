@@ -143,3 +143,27 @@ func TestPersonFromCreator(t *testing.T) {
 		}
 	}
 }
+
+func TestCallbackGuards(t *testing.T) {
+	b := &Broker{links: newLinkTable(), orgs: map[string]*Org{"org": {Name: "org"}}, callback: "https://cb/github/callback"}
+	b.links.m["id1"] = &pendingLink{person: "p", org: "org", state: "good", verifier: "v", expires: time.Now().Add(time.Minute)}
+	b.links.m["old"] = &pendingLink{person: "p", org: "org", state: "stale", verifier: "v", expires: time.Now().Add(-time.Minute)}
+	get := func(q string) int {
+		w := httptest.NewRecorder()
+		b.handleCallback(w, httptest.NewRequest("GET", "/github/callback?"+q, nil))
+		return w.Code
+	}
+	if c := get("state=forged&code=x"); c != 400 {
+		t.Fatalf("unknown state: %d", c)
+	}
+	if c := get("state=stale&code=x"); c != 400 {
+		t.Fatalf("expired link: %d", c)
+	}
+	// The person declines at GitHub: recorded, and the state can't be used again.
+	if c := get("state=good&error=access_denied"); c != 200 || b.links.m["id1"].outcome != "denied" {
+		t.Fatalf("declined: %d %q", c, b.links.m["id1"].outcome)
+	}
+	if c := get("state=good&code=x"); c != 400 {
+		t.Fatalf("state reused: %d", c)
+	}
+}
