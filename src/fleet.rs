@@ -63,6 +63,15 @@ struct NewSessionForm {
     picked: Vec<String>,
 }
 
+/// Your earlier sessions with the one picked agent, from kagent.
+enum KagentPast {
+    /// No single agent picked.
+    Idle,
+    Loading,
+    Loaded(Vec<crate::backend::kagent::PastKagentSession>),
+    Failed(String),
+}
+
 enum AgentList {
     Loading,
     Loaded(Vec<String>),
@@ -88,6 +97,8 @@ pub struct Fleet {
     shortcuts_open: bool,
     _past_task: Option<Task<()>>,
     _agents_task: Option<Task<()>>,
+    kagent_past: KagentPast,
+    _kagent_past_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     _ticker: gpui::Task<()>,
 }
@@ -182,6 +193,8 @@ impl Fleet {
             shortcuts_open: false,
             _past_task: None,
             _agents_task: None,
+            kagent_past: KagentPast::Idle,
+            _kagent_past_task: None,
             _subs: subs,
             _ticker: ticker,
         };
@@ -250,10 +263,69 @@ impl Fleet {
                     }
                     Err(e) => AgentList::Failed(format!("{e:#}")),
                 };
+                this.refresh_kagent_past(cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// With exactly one agent picked, asks kagent for your earlier sessions with it.
+    fn refresh_kagent_past(&mut self, cx: &mut Context<Self>) {
+        let agent = match self.form.picked.as_slice() {
+            [one] if self.form.backend == BackendKind::Kagent => one.clone(),
+            _ => {
+                self.kagent_past = KagentPast::Idle;
+                self._kagent_past_task = None;
+                return;
+            }
+        };
+        let url = self.form.kagent_url.read(cx).text().trim().to_owned();
+        self.kagent_past = KagentPast::Loading;
+        self._kagent_past_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::backend::kagent::list_sessions(&url, &agent) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.kagent_past = match result {
+                    Ok(list) => KagentPast::Loaded(list),
+                    Err(e) => KagentPast::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Add an earlier kagent session to the fleet (or jump to it if it's already there).
+    fn resume_kagent(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let KagentPast::Loaded(list) = &self.kagent_past else { return };
+        let Some(past) = list.get(ix).cloned() else { return };
+        let Some(agent) = self.form.picked.first().cloned() else { return };
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .position(|s| s.read(cx).config.resume.as_deref() == Some(past.id.as_str()))
+        {
+            self.select(existing, window, cx);
+            return;
+        }
+        let f = &self.form;
+        let text = |e: &Entity<TextInput>, cx: &App| e.read(cx).text().trim().to_owned();
+        let config = SessionConfig {
+            name: truncate(&past.title, 40),
+            backend: BackendKind::Kagent,
+            cwd: text(&f.cwd, cx),
+            model: text(&f.model, cx),
+            permission_mode: f.mode,
+            resume: Some(past.id.clone()),
+            kagent_url: text(&f.kagent_url, cx),
+            kagent_agent: agent,
+        };
+        let session = self.add_session(config, cx);
+        session.update(cx, |s, cx| s.start(cx));
+        self.save(cx);
+        self.select(self.sessions.len() - 1, window, cx);
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -873,6 +945,7 @@ impl Fleet {
                     .when(is_kagent, |d| {
                         d.child(field("kagent controller URL", &f.kagent_url))
                             .child(self.render_agent_picker(cx))
+                            .child(self.render_kagent_past(cx))
                     })
                     .child(field("First prompt", &f.first_prompt))
                     .when(!is_kagent, |d| d.child(self.render_past(cx)))
@@ -925,6 +998,7 @@ impl Fleet {
                                 None => picked.push(agent.clone()),
                             }
                             this.form.error = None;
+                            this.refresh_kagent_past(cx);
                             cx.notify();
                         },
                     ))
@@ -1004,6 +1078,67 @@ impl Fleet {
             .when(self.past.len() > 8, |d| {
                 d.child(div().text_xs().text_color(theme::text_faint()).child(format!("…and {} older", self.past.len() - 8)))
             })
+    }
+
+    fn render_kagent_past(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |t: String| div().text_xs().text_color(theme::text_faint()).child(t);
+        let header = |t: String| div().text_xs().text_color(theme::text_muted()).child(t);
+        let col = div().flex().flex_col().gap_1();
+        let list = match &self.kagent_past {
+            KagentPast::Idle => return col,
+            KagentPast::Loading => return col.child(header("Your earlier sessions · loading…".into())),
+            KagentPast::Failed(e) => return col.child(note(format!("Couldn't list earlier sessions: {e}"))),
+            KagentPast::Loaded(list) if list.is_empty() => {
+                return col.child(note("No earlier sessions of yours with this agent.".into()));
+            }
+            KagentPast::Loaded(list) => list,
+        };
+        let in_fleet: Vec<String> =
+            self.sessions.iter().filter_map(|s| s.read(cx).config.resume.clone()).collect();
+        let rows = list.iter().take(8).enumerate().map(|(ix, p)| {
+            let already = in_fleet.contains(&p.id);
+            let age = p.updated.elapsed().unwrap_or_default();
+            let meta = [
+                Some(format!("{} ago", ago(age))),
+                (p.turns > 0).then(|| format!("{} turns", p.turns)),
+                Some(truncate(&p.id, 8)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            div()
+                .id(("kagent-past", ix))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(theme::input_bg())
+                .hover(|s| s.bg(theme::hover_bg()))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.resume_kagent(ix, window, cx)))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().truncate().child(p.title.clone()))
+                        .when_some(p.last_prompt.clone(), |d, lp| {
+                            d.child(div().text_xs().text_color(theme::text_muted()).truncate().child(lp))
+                        })
+                        .child(div().text_xs().text_color(theme::text_faint()).child(meta)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if already { theme::text_muted() } else { theme::accent() })
+                        .child(if already { "Open" } else { "Resume →" }),
+                )
+        });
+        col.child(header(format!("Your earlier sessions ({})", list.len()))).children(rows)
     }
 
     fn render_session(&self, session: &Entity<Session>, cx: &mut Context<Self>) -> impl IntoElement {

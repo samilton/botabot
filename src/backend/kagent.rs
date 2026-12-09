@@ -197,12 +197,21 @@ pub fn spawn(config: &SessionConfig) -> anyhow::Result<SessionHandle> {
 /// The agents a kagent 1.x controller offers, as `namespace/name`, from its MCP endpoint's
 /// `list_agents` tool (the controller's only JSON listing; the rest is gRPC).
 pub fn list_agents(kagent_url: &str) -> anyhow::Result<Vec<String>> {
+    let text = mcp_call(kagent_url, "list_agents", json!({}))?;
+    parse_agent_list(&text)
+}
+
+fn base_url(kagent_url: &str) -> &str {
     let base = kagent_url.trim().trim_end_matches('/');
-    let base = if base.is_empty() { "http://127.0.0.1:8083" } else { base };
-    let url = format!("{base}/mcp");
+    if base.is_empty() { "http://127.0.0.1:8083" } else { base }
+}
+
+/// Calls one of kagent's MCP tools (stateless streamable HTTP) and returns the raw reply.
+fn mcp_call(kagent_url: &str, tool: &str, arguments: Value) -> anyhow::Result<String> {
+    let url = format!("{}/mcp", base_url(kagent_url));
     let token = bearer("")?;
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "list_agents", "arguments": {}}});
+        "params": {"name": tool, "arguments": arguments}});
     let resp = with_auth(agent().post(&url), token.as_deref())
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2025-06-18")
@@ -212,28 +221,32 @@ pub fn list_agents(kagent_url: &str) -> anyhow::Result<Vec<String>> {
         let status = resp.status();
         return Err(explain_status(status, &resp.into_body().read_to_string().unwrap_or_default()));
     }
-    let text = resp.into_body().read_to_string()?;
-    parse_agent_list(&text)
+    Ok(resp.into_body().read_to_string()?)
 }
 
-/// Reads a `list_agents` reply, sent either as plain JSON or as one SSE `data:` event.
-fn parse_agent_list(text: &str) -> anyhow::Result<Vec<String>> {
+/// A tool call's `structuredContent`, from a reply sent as plain JSON or one SSE `data:` event.
+fn mcp_result(tool: &str, text: &str) -> anyhow::Result<Value> {
     let json = text
         .lines()
         .find_map(|l| l.strip_prefix("data:"))
         .map(str::trim)
         .unwrap_or(text.trim());
-    let reply: Value = serde_json::from_str(json).context("kagent's list_agents reply isn't JSON")?;
+    let reply: Value = serde_json::from_str(json).with_context(|| format!("kagent's {tool} reply isn't JSON"))?;
     if let Some(err) = reply.get("error") {
-        return Err(anyhow!("list_agents failed: {err}"));
+        return Err(anyhow!("{tool} failed: {err}"));
     }
-    let result = reply.get("result").ok_or_else(|| anyhow!("list_agents returned no result"))?;
+    let result = reply.get("result").ok_or_else(|| anyhow!("{tool} returned no result"))?;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         let msg = result.pointer("/content/0/text").and_then(Value::as_str).unwrap_or("unknown error");
-        return Err(anyhow!("list_agents failed: {msg}"));
+        return Err(anyhow!("{tool} failed: {msg}"));
     }
+    Ok(result.get("structuredContent").cloned().unwrap_or(Value::Null))
+}
+
+fn parse_agent_list(text: &str) -> anyhow::Result<Vec<String>> {
+    let result = mcp_result("list_agents", text)?;
     let mut agents: Vec<String> = result
-        .pointer("/structuredContent/agents")
+        .pointer("/agents")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -241,6 +254,102 @@ fn parse_agent_list(text: &str) -> anyhow::Result<Vec<String>> {
         .collect();
     agents.sort();
     Ok(agents)
+}
+
+/// One of your earlier sessions with an agent, newest first.
+#[derive(Clone, Debug)]
+pub struct PastKagentSession {
+    pub id: String,
+    /// Its kagent name, else its first prompt.
+    pub title: String,
+    pub last_prompt: Option<String>,
+    pub turns: usize,
+    pub updated: std::time::SystemTime,
+}
+
+/// The signed-in person's sessions with `agent_ref` (kagent lists only the caller's own).
+pub fn list_sessions(kagent_url: &str, agent_ref: &str) -> anyhow::Result<Vec<PastKagentSession>> {
+    let (ns, name) = agent_ref
+        .split_once('/')
+        .ok_or_else(|| anyhow!("agent should be namespace/name, got {agent_ref:?}"))?;
+    let text = mcp_call(kagent_url, "list_sessions", json!({"agent": {"namespace": ns, "name": name}, "page_size": 50}))?;
+    let mut sessions = parse_session_list(&text)?;
+    sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+    sessions.truncate(12);
+    // Prompts make the list recognisable; a session whose turns can't be read still shows.
+    let target = Target { base: base_url(kagent_url).to_owned(), ns: ns.to_owned(), name: name.to_owned() };
+    let token = bearer(agent_ref)?;
+    for s in &mut sessions {
+        if let Ok(prompts) = session_prompts(&target, token.as_deref(), &s.id) {
+            s.turns = prompts.len();
+            if s.title.is_empty() {
+                s.title = prompts.first().cloned().unwrap_or_default();
+            }
+            s.last_prompt = prompts.last().filter(|p| **p != s.title).cloned();
+        }
+        if s.title.is_empty() {
+            s.title = format!("Session {}", &s.id[..s.id.len().min(8)]);
+        }
+    }
+    Ok(sessions)
+}
+
+fn parse_session_list(text: &str) -> anyhow::Result<Vec<PastKagentSession>> {
+    let result = mcp_result("list_sessions", text)?;
+    Ok(result
+        .pointer("/sessions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let when = s.get("updated_at").or(s.get("created_at")).and_then(Value::as_str).unwrap_or_default();
+            Some(PastKagentSession {
+                id: s.get("id")?.as_str()?.to_owned(),
+                title: s.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                last_prompt: None,
+                turns: 0,
+                updated: parse_rfc3339(when).unwrap_or(std::time::UNIX_EPOCH),
+            })
+        })
+        .collect())
+}
+
+/// The session's prompts, oldest first (one per turn; replies aren't fetched).
+fn session_prompts(target: &Target, token: Option<&str>, context: &str) -> anyhow::Result<Vec<String>> {
+    let body = rpc("ListTasks", json!({"contextId": context, "historyLength": 1, "includeArtifacts": false, "pageSize": 100}));
+    let mut resp = post(&target.endpoint(Proto::V1), &body, false, token, Proto::V1)?;
+    let reply: Value = resp.body_mut().read_json()?;
+    let mut tasks: Vec<Value> = reply.pointer("/result/tasks").and_then(Value::as_array).cloned().unwrap_or_default();
+    tasks.sort_by_key(|t| t.pointer("/status/timestamp").and_then(Value::as_str).unwrap_or_default().to_owned());
+    Ok(tasks
+        .iter()
+        .filter_map(|t| {
+            t.get("history")?.as_array()?.iter().find(|m| m.get("role").and_then(Value::as_str) == Some("ROLE_USER"))
+        })
+        .filter_map(|m| m.pointer("/parts/0/text").and_then(Value::as_str))
+        .map(|t| t.lines().next().unwrap_or_default().trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect())
+}
+
+/// `2026-12-08T19:35:00.123Z` (or with an offset) as a SystemTime.
+fn parse_rfc3339(s: &str) -> Option<std::time::SystemTime> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, sec) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    // Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+    let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let mut secs = days * 86_400 + h * 3600 + mi * 60 + sec;
+    let tail = &s[19..];
+    let tz = tail.find(['+', '-']).map(|i| &tail[i..]);
+    if let Some(tz) = tz.filter(|t| t.len() >= 6) {
+        let off = tz[1..3].parse::<i64>().ok()? * 3600 + tz[4..6].parse::<i64>().ok()? * 60;
+        secs -= if tz.starts_with('+') { off } else { -off };
+    }
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(secs).ok()?))
 }
 
 /// A kagent 1.x session's earlier turns, replayed as the events a live session produces:
@@ -729,6 +838,31 @@ mod tests {
             println!("{}", line.replace('\n', " "));
         }
         assert!(!entries.is_empty());
+    }
+
+    /// `BOTABOT_LIVE_KAGENT=http://host:8083 BOTABOT_LIVE_AGENT=ns/name cargo test -- --ignored live_sessions`
+    #[test]
+    #[ignore]
+    fn live_sessions() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        for s in list_sessions(&var("BOTABOT_LIVE_KAGENT"), &var("BOTABOT_LIVE_AGENT")).unwrap() {
+            println!("SESSION {} | {} turns | {:?} | last: {:?}", s.title, s.turns, s.updated, s.last_prompt);
+        }
+    }
+
+    #[test]
+    fn parses_session_list_and_times() {
+        let reply = concat!(
+            r#"data: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"sessions":["#,
+            r#"{"id":"a","agent":"kagent/coder","state":"READY","updated_at":"2026-12-08T19:35:00Z"},"#,
+            r#"{"id":"b","agent":"kagent/coder","name":"Cart bug","state":"READY","created_at":"2026-12-08T20:00:00.5+01:00"}]}}}"#
+        );
+        let s = parse_session_list(reply).unwrap();
+        assert_eq!((s[0].id.as_str(), s[0].title.as_str()), ("a", ""));
+        assert_eq!(s[1].title, "Cart bug");
+        let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs(s[0].updated), 1_796_758_500);
+        assert_eq!(secs(s[1].updated), 1_796_756_400); // 19:00Z
     }
 
     #[test]
