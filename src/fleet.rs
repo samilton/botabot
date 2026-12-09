@@ -159,6 +159,14 @@ impl Fleet {
                     if wants_agents && stale {
                         this.refresh_agents(cx);
                     }
+                    if typed.starts_with(['@', '/']) {
+                        let agents = match &this.form.agents {
+                            AgentList::Loaded(l) => format!("{} agents", l.len()),
+                            AgentList::Loading => "agents loading".into(),
+                            AgentList::Failed(e) => format!("agents failed: {e}"),
+                        };
+                        log::debug!("typed {typed:?}: {} suggestion(s), {agents}", this.hints(cx).len());
+                    }
                     cx.notify()
                 }
                 _ => {}
@@ -190,6 +198,20 @@ impl Fleet {
         }));
 
         let board = schedules_view::Board::new(window, cx);
+
+        // Tab in the composer takes the first suggestion. This has to run before key bindings:
+        // the textarea binds Tab to indent, and bindings win over key-down handlers.
+        let fleet = cx.entity().downgrade();
+        let composer = prompt.focus_handle(cx);
+        subs.push(cx.intercept_keystrokes(move |e, window, cx| {
+            let k = &e.keystroke;
+            if k.key != "tab" || k.modifiers.modified() || !composer.is_focused(window) {
+                return;
+            }
+            if fleet.update(cx, |this, cx| this.accept_hint(window, cx)).unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        }));
 
         theme::sync(window, cx);
         subs.push(cx.observe_window_appearance(window, |_, window, cx| theme::sync(window, cx)));
@@ -620,7 +642,9 @@ impl Fleet {
 
     /// Tab takes the first suggestion.
     fn accept_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(first) = self.hints(cx).into_iter().next() else { return false };
+        let hints = self.hints(cx);
+        log::debug!("tab: {} suggestion(s)", hints.len());
+        let Some(first) = hints.into_iter().next() else { return false };
         self.prompt.update(cx, |p, cx| p.set_value(first.insert, window, cx));
         true
     }
@@ -1672,17 +1696,7 @@ impl Fleet {
             .flex()
             .gap_2()
             .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                        let k = &e.keystroke;
-                        if k.key == "tab" && !k.modifiers.modified() && this.accept_hint(window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(Textarea::new(&self.prompt)),
-            )
+            .child(div().flex_1().child(Textarea::new(&self.prompt)))
             .child(button("send", "Send", Kind::Primary).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_prompt(window, cx))));
 
         div()
