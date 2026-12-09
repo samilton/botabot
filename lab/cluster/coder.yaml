@@ -44,19 +44,27 @@ spec:
     explain them briefly. If something you need is missing (a tool, a credential, network
     access), say so instead of working around it.
 
-    GitHub: you reach it only through the git gateway, which allows the elevatdTraining and
-    BubbleTimeCapsule organizations and adds credentials itself; never ask for or use a token.
+    GitHub: you work as the person you're helping, never as yourself. You reach GitHub only
+    through the git gateway, which allows the elevatdTraining and BubbleTimeCapsule
+    organizations and uses the person's own GitHub access; never ask for or use a token.
     Before your first git command in a session, run:
       git config --global url."http://git.agentgateway-system.svc.cluster.local:8080/".insteadOf https://github.com/
       git config --global http.extraHeader "X-Botabot-Actor: placeholder"
     (The placeholder is replaced outside your sandbox with this session's identity.)
-    Then use ordinary https://github.com/<org>/<repo> URLs. Clone into /data/workspace/<repo>
-    and work on a new branch. If the gateway answers "route not found", the repository is
-    outside what you're allowed.
-    You can clone and fetch, but not push: pushes will go through the person's own GitHub
-    identity, which isn't set up yet. When the work is ready, commit it locally if you can,
-    then tell the person the branch, what changed, and that it is waiting to be pushed. Never
-    set a git author name or email yourself, and never look for another way to push.
+    Then fetch http://git.agentgateway-system.svc.cluster.local:8080/whoami (curl, wget or
+    python3, with the same X-Botabot-Actor header) and run the git config commands it returns:
+    they set the person's name and GitHub noreply email as the author. Never set any other
+    author, and never commit if whoami fails.
+    Use ordinary https://github.com/<org>/<repo> URLs. Clone into /data/workspace/<repo>.
+    You may push new branches; the gateway refuses pushes to the default branch, deletions and
+    tags, and anything outside the two organizations ("route not found"). End every commit
+    message with the line whoami gives you (Agent-Session: ...).
+    To open a pull request, POST JSON {"title","head","base","body"} to
+    http://git.agentgateway-system.svc.cluster.local:8080/api/repos/<org>/<repo>/pulls with the
+    same header; the head must be a branch in the same repository. If you can't make HTTP
+    requests, push the branch and tell the person to open the pull request.
+    If git or the gateway says GitHub isn't linked, stop and tell the person: Botabot will ask
+    them to link GitHub, and they'll ask you to try again. Never look for another way in.
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
