@@ -1,0 +1,73 @@
+# Multi-user kagent: people sign in with Entra, and each sees only their own sessions.
+#
+#   Botabot ──Entra token──▶ agentgateway "kagent" ──same token──▶ kagent controller
+#                            checks signature, issuer,              (trusted-proxy mode:
+#                            audience, Botabot.User role            reads the user from `oid`)
+#
+# kagent's trusted-proxy mode does NOT verify the token itself; it trusts whoever forwards it.
+# So two things here are essential, not optional:
+#   1. agentgateway verifies every token (AgentgatewayPolicy below), and
+#   2. nothing but agentgateway can reach the controller (NetworkPolicy below).
+# kagent then records the signed-in user as each session's owner, and another person's
+# sessions look absent.
+#
+# Rendered with values from lab/out/lab.json (git-ignored), see lab/cluster/README.md:
+#   ISSUER    https://login.microsoftonline.com/<tenant>/v2.0
+#   JWKS_URI  https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
+#   AUDIENCE  the Botabot server API's client ID (tokens for api://<it>/access_as_user)
+# and kagent itself switched to trusted-proxy (helm, README).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: kagent-entra
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: kagent}
+  traffic:
+    jwtAuthentication:
+      mode: Strict                  # no token or a bad one: 401
+      preserveToken: true           # kagent needs the token to know who the user is
+      providers:
+        - issuer: ${ISSUER}
+          audiences: ["${AUDIENCE}"]
+          jwks:
+            remote:
+              url: ${JWKS_URI}
+    authorization:                  # valid token without a Botabot role: 403
+      action: Allow
+      policy:
+        matchExpressions:
+          - '"Botabot.User" in jwt.roles || "Botabot.Admin" in jwt.roles'
+---
+# Only these may reach the controller:
+#  - the kagent agentgateway (people, with verified Entra tokens),
+#  - whoami-mcp (agent identity lookups; actor tokens are verified by kagent itself),
+#  - Agent Substrate (ate-system),
+#  - the node, for the readiness probe.
+# The kagent web UI is deliberately not on the list: it forwards browser requests unchecked,
+# so it stays off until it has its own sign-in (oauth2-proxy).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kagent-controller-gateway-only
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kagent
+      app.kubernetes.io/component: controller
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agentgateway-system}
+          podSelector:
+            matchLabels: {gateway.networking.k8s.io/gateway-name: kagent}
+        - podSelector:
+            matchLabels: {app: whoami-mcp}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ate-system}
+        - ipBlock: {cidr: ${NODE_CIDR}}
+      ports:
+        - {port: 8083, protocol: TCP}

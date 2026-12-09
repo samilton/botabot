@@ -11,6 +11,7 @@ agentgateway v1.8:
 | `coder.yaml` | A coding agent: Claude Code on the `claude-default` harness, in a gVisor sandbox (label `botabot.dev/kind=coding`). |
 | `whoami-mcp.yaml` | An MCP server whose tools answer according to the calling agent's verified identity. |
 | `kagent-gateway.yaml` | agentgateway in front of the kagent controller (A2A and MCP). |
+| `kagent-auth.yaml` | Multi-user: Entra sign-in checked at that gateway, each person sees only their own sessions, and nothing else can reach the controller. |
 | `github-access.yaml` | Git access limited to two GitHub organizations, through a gateway that adds short-lived GitHub App tokens. |
 
 Apply in that order. `anthropic-wif.yaml` needs the IDs from your Claude Console loaded first (below).
@@ -43,6 +44,33 @@ kubectl -n agentgateway-system create configmap anthropic-wif \
 
 If the exchange fails, the Console's *Authentication events* tab says why (a subject typo shows
 up as `match_subject_prefix`).
+
+## People: Entra sign-in, one person's sessions each
+
+`kagent-auth.yaml` makes kagent multi-user. Botabot signs in with Entra and sends a token for
+the Botabot server API (`api://<server>/access_as_user`) on every request. The `kagent`
+agentgateway checks its signature, issuer and audience, and requires the `Botabot.User` or
+`Botabot.Admin` role. kagent runs in `trusted-proxy` mode: it takes the user from the token's
+`oid` claim and records it as each session's owner, so other people's sessions look absent.
+
+kagent doesn't check the token itself in that mode, so the controller accepts connections only
+from the gateway, whoami-mcp, Agent Substrate and the node's probe (a NetworkPolicy). The kagent
+web UI is off for now: it would forward unchecked requests, so it needs its own sign-in first.
+
+The Entra side comes from `lab/tofu` (the server API, its roles, the Botabot desktop app with
+consent). Give someone access by assigning them `Botabot.User` on the server API's enterprise
+application. Apply with the IDs from `lab/out/lab.json`:
+
+```sh
+ISSUER=$(jq -r .issuer lab/out/lab.json) JWKS_URI=$(jq -r .jwks_uri lab/out/lab.json) \
+AUDIENCE=$(jq -r .server.client_id lab/out/lab.json) NODE_CIDR=<node IP>/32 \
+  envsubst < lab/cluster/kagent-auth.yaml | kubectl apply -f -
+helm upgrade kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent --version 1.0.1 -n kagent \
+  --reuse-values --set config.server.auth.mode=trusted-proxy \
+  --set config.server.auth.userIdClaim=oid --set config.server.auth.serviceAccount.authority=kubernetes
+```
+
+Botabot's `auth.json` needs `"default_scope": "api://<server client id>/access_as_user"`.
 
 ## GitHub access (two organizations)
 

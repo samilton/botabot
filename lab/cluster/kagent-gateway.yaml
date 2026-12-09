@@ -5,7 +5,7 @@
 # Going through the gateway also means kagent sees cluster traffic rather than a loopback
 # port-forward, whose non-localhost Host header its MCP endpoint rejects.
 #
-# Next (step 3): require an Entra token here, with the Botabot.User role.
+# kagent-auth.yaml requires an Entra token here, with a Botabot role.
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
