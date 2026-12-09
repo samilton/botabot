@@ -198,6 +198,12 @@ spec:
   parentRefs:
     - name: git
   rules:
+    # git-broker, while people link GitHub: who-am-I, and a path that only exercises identity.
+    - matches:
+        - {method: GET, path: {type: Exact, value: /whoami}}
+        - {method: GET, path: {type: PathPrefix, value: /broker-check/}}
+      backendRefs:
+        - {kind: Service, name: git-broker, namespace: git-broker, port: 8080}
     - matches:
         # Clone and fetch only (git's upload-pack). Pushing (receive-pack) matches nothing here:
         # until pushes go through the person's own GitHub identity, agents can read, not write.
@@ -235,3 +241,10 @@ metadata:
 spec:
   destinations:
     - origin: http://git.agentgateway-system.svc.cluster.local:8080
+      # Substrate puts the calling session's signed token here, outside the sandbox; git sends a
+      # placeholder (http.extraHeader). git-broker asks kagent whose session it is.
+      authentication:
+        header: X-Botabot-Actor
+        prefix: "Bearer "
+        actorJwt:
+          audiences: [kagent-agent-info]

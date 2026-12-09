@@ -48,6 +48,8 @@ spec:
     BubbleTimeCapsule organizations and adds credentials itself; never ask for or use a token.
     Before your first git command in a session, run:
       git config --global url."http://git.agentgateway-system.svc.cluster.local:8080/".insteadOf https://github.com/
+      git config --global http.extraHeader "X-Botabot-Actor: placeholder"
+    (The placeholder is replaced outside your sandbox with this session's identity.)
     Then use ordinary https://github.com/<org>/<repo> URLs. Clone into /data/workspace/<repo>
     and work on a new branch. If the gateway answers "route not found", the repository is
     outside what you're allowed.

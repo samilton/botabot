@@ -35,7 +35,9 @@ say() { printf '\n\033[1;33m==> %s\033[0m\n' "$*"; }
 my_ip() { curl -fsS https://api.ipify.org; }
 vm_ip() { az vm show -d -g "$RG" -n "$VM" --query publicIps -o tsv; }
 vm_host() {
-  if command -v tailscale >/dev/null && tailscale ping -c 1 --timeout 3s "$TAILNET_HOST" >/dev/null 2>&1; then
+  # tailscale ping can miss its timeout over a relay, so also try the ssh port directly.
+  if { command -v tailscale >/dev/null && tailscale ping -c 1 --timeout 3s "$TAILNET_HOST" >/dev/null 2>&1; } ||
+    nc -z -w 5 "$TAILNET_HOST" 22 >/dev/null 2>&1; then
     echo "$TAILNET_HOST"
   else
     vm_ip
