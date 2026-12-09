@@ -6,8 +6,8 @@
 # the WIF token. Nothing in the sandbox can reach Anthropic directly; the harness's egress grant
 # covers only the gateway's origin.
 #
-# Not here yet: GitHub (an in-cluster GitHub MCP server behind agentgateway, called with the
-# agent's own Substrate identity), and approvals for writes.
+# GitHub: read-only for now (clone and fetch through the git gateway). Writes will go through
+# the person's own GitHub identity, never an agent's or the App's: see lab/cluster/README.md.
 apiVersion: api.kagent.dev/v1alpha3
 kind: ModelConfig
 metadata:
@@ -48,9 +48,13 @@ spec:
     BubbleTimeCapsule organizations and adds credentials itself; never ask for or use a token.
     Before your first git command in a session, run:
       git config --global url."http://git.agentgateway-system.svc.cluster.local:8080/".insteadOf https://github.com/
-    Then use ordinary https://github.com/<org>/<repo> URLs. Clone into /data/workspace/<repo>,
-    work on a new branch, and push that branch; the default branch is protected. If the
-    gateway answers "route not found", the repository is outside what you're allowed.
+    Then use ordinary https://github.com/<org>/<repo> URLs. Clone into /data/workspace/<repo>
+    and work on a new branch. If the gateway answers "route not found", the repository is
+    outside what you're allowed.
+    You can clone and fetch, but not push: pushes will go through the person's own GitHub
+    identity, which isn't set up yet. When the work is ready, commit it locally if you can,
+    then tell the person the branch, what changed, and that it is waiting to be pushed. Never
+    set a git author name or email yourself, and never look for another way to push.
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent

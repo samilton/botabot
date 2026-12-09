@@ -78,10 +78,17 @@ belongs to the person who made it, and its runs are their sessions.
 
 ## GitHub access (two organizations)
 
-`github-access.yaml` lets coding agents clone and push only in **elevatdTraining** and
-**BubbleTimeCapsule**. Sandboxes reach GitHub only through the `git` agentgateway, which routes
-those two organizations' paths, each with its own short-lived token, and returns 404 for
-anything else. Agents get it through `egressPolicyRefs: [github-via-gateway]`; nothing else
+**The rule:** an agent never acts beyond what the person it works for could do, never takes
+credit as itself, and reaches GitHub only through a path we control and log. Git is a path to
+security problems, data exfiltration and destruction, so it is managed here, not in the agent.
+
+Today that means **read-only**: `github-access.yaml` lets coding agents clone and fetch in
+**elevatdTraining** and **BubbleTimeCapsule**, and nothing else. The route matches only git's
+upload-pack requests; pushes (receive-pack) get 404. Pushes and pull requests will go through
+the person's own GitHub identity, held by a broker in the cluster and never by the sandbox
+(in progress). Sandboxes reach GitHub only through the `git` agentgateway, which routes those
+two organizations' paths, each with its own short-lived token, and returns 404 for anything
+else. Agents get it through `egressPolicyRefs: [github-via-gateway]`; nothing else
 gives a sandbox a route to GitHub (from `coder`, `git ls-remote https://github.com/...` fails
 with "Could not resolve host"). `coder`'s prompt has it run, once per session:
 

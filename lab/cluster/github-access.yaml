@@ -199,16 +199,26 @@ spec:
     - name: git
   rules:
     - matches:
-        - path: {type: PathPrefix, value: /elevatdTraining/}
-        - path: {type: PathPrefix, value: /elevatdtraining/}
+        # Clone and fetch only (git's upload-pack). Pushing (receive-pack) matches nothing here:
+        # until pushes go through the person's own GitHub identity, agents can read, not write.
+        - method: GET
+          path: {type: RegularExpression, value: '^/(elevatdTraining|elevatdtraining)/[^/]+/info/refs$'}
+          queryParams: [{type: Exact, name: service, value: git-upload-pack}]
+        - method: POST
+          path: {type: RegularExpression, value: '^/(elevatdTraining|elevatdtraining)/[^/]+/git-upload-pack$'}
       filters:
         - type: URLRewrite
           urlRewrite: {hostname: github.com}
       backendRefs:
         - {group: agentgateway.dev, kind: AgentgatewayBackend, name: github-elevatd}
     - matches:
-        - path: {type: PathPrefix, value: /BubbleTimeCapsule/}
-        - path: {type: PathPrefix, value: /bubbletimecapsule/}
+        # Clone and fetch only (git's upload-pack). Pushing (receive-pack) matches nothing here:
+        # until pushes go through the person's own GitHub identity, agents can read, not write.
+        - method: GET
+          path: {type: RegularExpression, value: '^/(BubbleTimeCapsule|bubbletimecapsule)/[^/]+/info/refs$'}
+          queryParams: [{type: Exact, name: service, value: git-upload-pack}]
+        - method: POST
+          path: {type: RegularExpression, value: '^/(BubbleTimeCapsule|bubbletimecapsule)/[^/]+/git-upload-pack$'}
       filters:
         - type: URLRewrite
           urlRewrite: {hostname: github.com}
